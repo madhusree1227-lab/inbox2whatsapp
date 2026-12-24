@@ -1,0 +1,233 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {
+  connectWhatsApp,
+  describeNonJsonResponse,
+  extractWorkerErrorDetail,
+  getWhatsAppConfig,
+  getWhatsAppStatus,
+  normalizeWorkerUrl,
+  sendWhatsAppMessage,
+} from './whatsappProxy';
+
+test('normalizeWorkerUrl strips quotes, trailing slashes, and accidental internal paths', () => {
+  assert.equal(normalizeWorkerUrl(' "https://worker.example.com/" '), 'https://worker.example.com');
+  assert.equal(normalizeWorkerUrl('https://worker.example.com/internal/whatsapp/connect'), 'https://worker.example.com');
+  assert.equal(normalizeWorkerUrl('https://worker.example.com/health'), 'https://worker.example.com');
+  assert.equal(normalizeWorkerUrl('ftp://invalid.example.com'), null);
+  assert.equal(normalizeWorkerUrl('not-a-url'), null);
+});
+
+test('getWhatsAppConfig flags short secret, self APP_URL, GitHub, and dashboard URLs', () => {
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+  const prevAppUrl = process.env.APP_URL;
+  try {
+    process.env.APP_URL = 'https://my-app.run.app';
+    process.env.WHATSAPP_SERVICE_URL = 'https://worker.example.com';
+    process.env.WHATSAPP_SERVICE_SECRET = 'too-short-secret';
+    const shortCfg = getWhatsAppConfig();
+    assert.equal(shortCfg.configured, true);
+    assert.match(shortCfg.configError || '', /32 characters/);
+
+    process.env.WHATSAPP_SERVICE_SECRET = 's'.repeat(40);
+    process.env.WHATSAPP_SERVICE_URL = 'https://my-app.run.app/';
+    assert.match(getWhatsAppConfig().configError || '', /points to this main web app/);
+
+    process.env.WHATSAPP_SERVICE_URL = 'https://github.com/user/repo/tree/main/whatsapp-service';
+    assert.match(getWhatsAppConfig().configError || '', /points to GitHub/);
+
+    process.env.WHATSAPP_SERVICE_URL = 'https://railway.com/project/abc123';
+    assert.match(getWhatsAppConfig().configError || '', /hosting dashboard/);
+
+    process.env.WHATSAPP_SERVICE_URL = 'https://web.whatsapp.com';
+    assert.match(getWhatsAppConfig().configError || '', /WhatsApp\/Meta/);
+
+    process.env.WHATSAPP_SERVICE_URL = 'https://worker-prod.up.railway.app';
+    assert.equal(getWhatsAppConfig().configError, null);
+  } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
+  }
+});
+
+test('extractWorkerErrorDetail surfaces JSON error and strips HTML proxy 400 pages', () => {
+  assert.equal(
+    extractWorkerErrorDetail(400, JSON.stringify({ error: 'Missing or invalid userId.' }), '/internal/whatsapp/status?userId=12345'),
+    'WhatsApp worker HTTP 400 on /internal/whatsapp/status: Missing or invalid userId.'
+  );
+  const htmlDetail = extractWorkerErrorDetail(
+    400,
+    '<html><head><title>400</title></head><body><h1>400 Bad Request</h1><p>Header rejected</p></body></html>',
+    '/internal/whatsapp/status?userId=12345',
+    'https://wrong-host.example.com/internal/whatsapp'
+  );
+  assert.equal(htmlDetail.includes('https://wrong-host.example.com'), true);
+  assert.equal(htmlDetail.includes('400 Bad Request'), true);
+  assert.equal(htmlDetail.includes('<html>'), false);
+  assert.equal(htmlDetail.includes('12345'), false);
+});
+
+test('describeNonJsonResponse identifies main SPA, redirect host, HTML title, and redacts secrets', () => {
+  const secret = 'x'.repeat(40);
+  const spaMsg = describeNonJsonResponse({
+    status: 200,
+    contentType: 'text/html; charset=utf-8',
+    baseUrl: 'https://wrong-service.up.railway.app',
+    rawBody: '<!doctype html><html><head><title>inBox2Whatsapp</title></head><body><div id="root"></div><script src="/assets/index-abc.js"></script></body></html>',
+    path: '/internal/whatsapp/status?userId=106241798394609276741',
+    secret,
+  });
+  assert.match(spaMsg, /main inBox2Whatsapp web app HTML page/);
+  assert.match(spaMsg, /Root Directory to "whatsapp-service"/);
+  assert.equal(spaMsg.includes('106241798394609276741'), false);
+
+  const loginMsg = describeNonJsonResponse({
+    status: 200,
+    contentType: 'text/html',
+    baseUrl: 'https://worker.example.com',
+    finalUrl: 'https://auth.example.com/login',
+    redirected: true,
+    rawBody: `<html><head><title>Sign In ${secret}</title></head><body>Login</body></html>`,
+    path: '/internal/whatsapp/status?userId=999',
+    secret,
+  });
+  assert.match(loginMsg, /redirected to https:\/\/auth\.example\.com/);
+  assert.match(loginMsg, /\[redacted\]/);
+  assert.equal(loginMsg.includes(secret), false);
+});
+
+test('proxy omits Content-Type on GET, sends JSON on POST, and diagnoses non-JSON 400', async () => {
+  const seen: Array<{ method?: string; url?: string; contentType?: string; auth?: string; body: string }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf-8');
+      seen.push({
+        method: req.method,
+        url: req.url,
+        contentType: req.headers['content-type'],
+        auth: req.headers.authorization,
+        body,
+      });
+
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url?.startsWith('/internal/whatsapp/status')) {
+        if (req.headers['content-type']) {
+          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.end('Unexpected Content-Type on GET');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'disconnected', message: 'Ready' }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/internal/whatsapp/connect') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'connecting', message: 'Booting Chromium' }));
+        return;
+      }
+
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Bad request payload');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const secret = 'a'.repeat(40);
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+
+  try {
+    process.env.WHATSAPP_SERVICE_URL = `http://127.0.0.1:${address.port}/internal/whatsapp`;
+    process.env.WHATSAPP_SERVICE_SECRET = secret;
+
+    const status = await getWhatsAppStatus('google_user_123');
+    assert.equal(status.status, 'disconnected');
+    assert.equal(status.error, null);
+    assert.equal(seen[0].contentType, undefined);
+    assert.equal(seen[0].auth, `Bearer ${secret}`);
+
+    const connect = await connectWhatsApp('google_user_123');
+    assert.equal(connect.status, 'connecting');
+    assert.equal(seen[1].contentType, 'application/json');
+    assert.deepEqual(JSON.parse(seen[1].body), { userId: 'google_user_123' });
+
+    // Unconfigured / send error never reports confirmed true
+    const badSend = await sendWhatsAppMessage('google_user_123', { message: 'Hello' });
+    assert.equal(badSend.confirmed, false);
+    assert.equal(badSend.error?.includes('Bad request payload'), true);
+    assert.equal(badSend.error?.includes('/health is reachable'), true);
+  } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('proxy rejects HTML 200 and empty 200 responses and checks /health returns JSON', async () => {
+  let mode: 'html' | 'empty' | 'old_health' = 'html';
+  const server = http.createServer((req, res) => {
+    if (mode === 'old_health' && req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok' }));
+      return;
+    }
+    if (mode === 'html' || mode === 'old_health') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>Portal</title></head><body>Not a worker</body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+
+  try {
+    process.env.WHATSAPP_SERVICE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.WHATSAPP_SERVICE_SECRET = 'b'.repeat(40);
+
+    mode = 'html';
+    const htmlStatus = await getWhatsAppStatus('google_user_456');
+    assert.equal(htmlStatus.status, 'error');
+    assert.match(htmlStatus.error || '', /HTTP 200, text\/html/);
+    assert.match(htmlStatus.error || '', /page title: "Portal"/);
+    assert.match(htmlStatus.error || '', /\/health also returned non-JSON/);
+    assert.equal(htmlStatus.error?.includes('google_user_456'), false);
+
+    mode = 'old_health';
+    const oldHealthStatus = await getWhatsAppStatus('google_user_456');
+    assert.equal(oldHealthStatus.status, 'error');
+    assert.match(oldHealthStatus.error || '', /older or different build/);
+
+    mode = 'empty';
+    const emptyStatus = await getWhatsAppStatus('google_user_456');
+    assert.equal(emptyStatus.status, 'error');
+    assert.match(emptyStatus.error || '', /empty response body/);
+  } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

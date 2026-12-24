@@ -159,6 +159,10 @@ export function DashboardView({
               ? 'Connected'
               : whatsappState?.status === 'qr_ready'
               ? 'Waiting for QR Scan'
+              : whatsappState?.status === 'connecting'
+              ? 'Connecting...'
+              : whatsappState?.status === 'error'
+              ? 'Connection Error'
               : whatsappState?.status === 'service_unconfigured'
               ? 'Worker Not Set Up'
               : 'Disconnected'}

@@ -135,15 +135,20 @@ function start(userId, attempts = 0) {
   session.client = client;
 
   client.on('qr', async (value) => {
-    const qrCodeDataUrl = await QRCode.toDataURL(value, { width: 280, margin: 2 });
-    if (session.closed || !['connecting', 'qr_ready'].includes(session.status)) return;
-    Object.assign(session, {
-      status: 'qr_ready',
-      qrCodeDataUrl,
-      qrExpiresAt: new Date(Date.now() + QR_TTL_MS).toISOString(),
-      message: 'Scan this QR code with WhatsApp → Linked Devices → Link a Device.',
-      error: null,
-    });
+    try {
+      const qrCodeDataUrl = await QRCode.toDataURL(value, { width: 280, margin: 2 });
+      if (session.closed || !['connecting', 'qr_ready'].includes(session.status)) return;
+      Object.assign(session, {
+        status: 'qr_ready',
+        qrCodeDataUrl,
+        qrExpiresAt: new Date(Date.now() + QR_TTL_MS).toISOString(),
+        message: 'Scan this QR code with WhatsApp → Linked Devices → Link a Device.',
+        error: null,
+      });
+      log(userId, 'qr_ready');
+    } catch (err) {
+      end(session, 'error', 'Failed to generate WhatsApp QR code image.', err?.message || String(err));
+    }
   });
 
   client.on('authenticated', () => {
@@ -157,7 +162,11 @@ function start(userId, attempts = 0) {
     session.accountName = client.info?.pushname || 'Personal WhatsApp';
     session.accountPhone = client.info?.wid?.user ? `+${client.info.wid.user}` : null;
     session.connectedAt = session.lastActiveAt = new Date().toISOString();
-    fs.writeFileSync(markerFile(userId), '', { mode: 0o600 });
+    try {
+      fs.writeFileSync(markerFile(userId), '', { mode: 0o600 });
+    } catch (err) {
+      console.error(`[sessions] failed to persist active marker in ${SESSION_DIR}: ${err.message}`);
+    }
   });
 
   client.on('auth_failure', (reason) => {
@@ -225,6 +234,7 @@ const secretHash = sha256(SECRET);
 app.use((req, res, next) => {
   const [scheme, token] = (req.get('authorization') || '').split(' ');
   if (scheme?.toLowerCase() !== 'bearer' || !token || !crypto.timingSafeEqual(sha256(token), secretHash)) {
+    res.set('WWW-Authenticate', 'Bearer');
     return res.status(401).json({ error: 'Unauthorized worker call.' });
   }
   next();
@@ -233,8 +243,9 @@ app.use(express.json({ limit: '32kb' }));
 
 // The main app derives userId from a verified Google account before calling.
 app.use('/internal/whatsapp', (req, res, next) => {
-  const userId = req.body?.userId || req.query.userId || req.get('x-user-id');
+  const userId = req.body?.userId || req.query?.userId || req.get('x-user-id');
   if (typeof userId !== 'string' || !USER_ID.test(userId)) {
+    console.warn(`[http 400] ${req.method} ${req.originalUrl}: missing or invalid userId`);
     return res.status(400).json({ error: 'Missing or invalid userId.' });
   }
   req.userId = userId;
@@ -339,8 +350,14 @@ app.post('/internal/whatsapp/send', async (req, res) => {
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
 app.use((err, req, res, next) => {
   const status = err.status >= 400 && err.status < 500 ? err.status : 500;
-  if (status === 500) console.error(`[http] ${err.message}`);
-  res.status(status).json({ error: status === 500 ? 'Internal server error' : 'Invalid request' });
+  const detail =
+    err.type === 'entity.parse.failed'
+      ? 'Invalid JSON request body.'
+      : status === 500
+      ? 'Internal server error'
+      : err.message || 'Invalid request';
+  console.error(`[http ${status}] ${req.method} ${req.originalUrl}: ${err.message}`);
+  res.status(status).json({ error: detail });
 });
 
 const server = app.listen(PORT, '0.0.0.0', (err) => {
@@ -349,6 +366,10 @@ const server = app.listen(PORT, '0.0.0.0', (err) => {
     process.exit(1);
   }
   console.log(`[http] listening on 0.0.0.0:${PORT}`);
+  console.log(`[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} secretConfigured=true`);
+  if (process.env.RAILWAY_ENVIRONMENT && !SESSION_DIR.startsWith('/data')) {
+    console.warn(`[config] WARNING: SESSION_DIR (${SESSION_DIR}) is not under /data. Attach a Railway Volume at /data and set SESSION_DIR=/data/sessions for persistence.`);
+  }
   // Reconnect the accounts that were linked before the restart.
   const linked = fs.readdirSync(SESSION_DIR)
     .filter((name) => name.startsWith('active-'))

@@ -1,13 +1,23 @@
 import type { WhatsAppLiveState } from '../src/types/app';
 
-function validateWorkerUrl(rawUrl: string | undefined): string | null {
+export function normalizeWorkerUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl || !rawUrl.trim()) return null;
+  // Strip accidental surrounding quotes or whitespace pasted into Secrets UI
+  const cleaned = rawUrl.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!cleaned) return null;
+
   try {
-    const parsed = new URL(rawUrl.trim());
+    const parsed = new URL(cleaned);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
-    return parsed.toString().replace(/\/+$/, '');
+    let pathname = parsed.pathname.replace(/\/+$/, '');
+    // Tolerate URLs pasted with /internal/whatsapp... or /health suffixes
+    pathname = pathname
+      .replace(/\/internal\/whatsapp(\/.*)?$/i, '')
+      .replace(/\/health$/i, '')
+      .replace(/\/+$/, '');
+    return `${parsed.origin}${pathname}`;
   } catch {
     return null;
   }
@@ -18,30 +28,111 @@ export function getWhatsAppConfig(): {
   mode: 'external_service' | 'embedded_local' | 'unconfigured';
   baseUrl: string | null;
   secret: string;
+  configError: string | null;
 } {
-  const baseUrl = validateWorkerUrl(process.env.WHATSAPP_SERVICE_URL);
-  const secret = (process.env.WHATSAPP_SERVICE_SECRET || '').trim();
-  if (baseUrl) {
+  const rawUrl = process.env.WHATSAPP_SERVICE_URL;
+  const baseUrl = normalizeWorkerUrl(rawUrl);
+  const secret = (process.env.WHATSAPP_SERVICE_SECRET || '').trim().replace(/^['"]+|['"]+$/g, '').trim();
+
+  if (!rawUrl || !rawUrl.trim()) {
+    return {
+      configured: false,
+      mode: 'unconfigured',
+      baseUrl: null,
+      secret: '',
+      configError: null,
+    };
+  }
+
+  if (!baseUrl) {
+    return {
+      configured: false,
+      mode: 'unconfigured',
+      baseUrl: null,
+      secret: '',
+      configError:
+        'WHATSAPP_SERVICE_URL is invalid. Enter a full http:// or https:// base URL (for example https://your-worker.up.railway.app).',
+    };
+  }
+
+  const appBaseUrl = normalizeWorkerUrl(process.env.APP_URL);
+  const parsedWorker = new URL(baseUrl);
+  const workerHost = parsedWorker.hostname.toLowerCase();
+
+  if (appBaseUrl && baseUrl === appBaseUrl) {
     return {
       configured: true,
       mode: 'external_service',
       baseUrl,
       secret,
+      configError: `WHATSAPP_SERVICE_URL (${parsedWorker.origin}) points to this main web app instead of the standalone whatsapp-service/ worker. Deploy whatsapp-service/ on a persistent host and update WHATSAPP_SERVICE_URL.`,
     };
   }
+
+  if (workerHost === 'github.com' || workerHost === 'www.github.com') {
+    return {
+      configured: true,
+      mode: 'external_service',
+      baseUrl,
+      secret,
+      configError:
+        'WHATSAPP_SERVICE_URL points to GitHub instead of a running whatsapp-service/ deployment. Deploy whatsapp-service/ first and paste the live https:// URL your host gives you.',
+    };
+  }
+
+  if (workerHost === 'railway.com' || workerHost === 'www.railway.com' || workerHost === 'dashboard.render.com') {
+    return {
+      configured: true,
+      mode: 'external_service',
+      baseUrl,
+      secret,
+      configError:
+        'WHATSAPP_SERVICE_URL points to your hosting dashboard instead of the deployed worker domain (for example https://your-service.up.railway.app or https://your-service.onrender.com).',
+    };
+  }
+
+  if (
+    workerHost === 'whatsapp.com' ||
+    workerHost.endsWith('.whatsapp.com') ||
+    workerHost === 'facebook.com' ||
+    workerHost.endsWith('.facebook.com') ||
+    workerHost === 'meta.com' ||
+    workerHost.endsWith('.meta.com')
+  ) {
+    return {
+      configured: true,
+      mode: 'external_service',
+      baseUrl,
+      secret,
+      configError: `WHATSAPP_SERVICE_URL (${parsedWorker.origin}) points to WhatsApp/Meta instead of your deployed whatsapp-service/ worker. Use your Railway worker https:// domain (for example https://your-service.up.railway.app).`,
+    };
+  }
+
+  if (!secret || secret.length < 32) {
+    return {
+      configured: true,
+      mode: 'external_service',
+      baseUrl,
+      secret,
+      configError:
+        'WHATSAPP_SERVICE_SECRET must be set and at least 32 characters long to match whatsapp-service/server.js.',
+    };
+  }
+
   return {
-    configured: false,
-    mode: 'unconfigured',
-    baseUrl: null,
-    secret: '',
+    configured: true,
+    mode: 'external_service',
+    baseUrl,
+    secret,
+    configError: null,
   };
 }
 
-function unconfiguredState(customMessage?: string): WhatsAppLiveState {
+function unconfiguredState(customMessage?: string, error?: string | null): WhatsAppLiveState {
   return {
     available: false,
     mode: 'unconfigured',
-    status: 'service_unconfigured',
+    status: error ? 'error' : 'service_unconfigured',
     qrCodeDataUrl: null,
     qrExpiresAt: null,
     accountName: null,
@@ -51,8 +142,152 @@ function unconfiguredState(customMessage?: string): WhatsAppLiveState {
     message:
       customMessage ||
       'Personal WhatsApp Web linking requires a persistent Node.js worker running whatsapp-web.js and Chromium. Deploy the included whatsapp-service/ folder and set WHATSAPP_SERVICE_URL and WHATSAPP_SERVICE_SECRET in your server environment.',
-    error: null,
+    error: error || null,
   };
+}
+
+function redactSecret(text: string, secret: string): string {
+  if (!text || !secret) return text;
+  return text.split(secret).join('[redacted]');
+}
+
+function safeOrigin(urlString: string): string {
+  try {
+    return new URL(urlString).origin;
+  } catch {
+    return 'configured host';
+  }
+}
+
+function extractHtmlTitle(rawBody: string): string | null {
+  const match = rawBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match || !match[1]) return null;
+  const cleaned = match[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 80) : null;
+}
+
+export function describeNonJsonResponse(params: {
+  status: number;
+  contentType: string;
+  baseUrl: string;
+  finalUrl?: string;
+  redirected?: boolean;
+  rawBody: string;
+  path: string;
+  secret?: string;
+}): string {
+  const cleanPath = params.path.split('?')[0];
+  const origin = safeOrigin(params.baseUrl);
+  const contentType = (params.contentType || 'unknown').split(';')[0].trim();
+  const body = redactSecret(params.rawBody || '', params.secret || '').trim();
+  const title = extractHtmlTitle(body);
+  const redirectOrigin =
+    params.redirected && params.finalUrl && safeOrigin(params.finalUrl) !== origin
+      ? safeOrigin(params.finalUrl)
+      : null;
+
+  const looksLikeMainApp =
+    /inBox2Whatsapp/i.test(title || '') ||
+    (body.includes('id="root"') && (/\/src\/main\.tsx/i.test(body) || /\/assets\/index-/i.test(body)));
+
+  if (looksLikeMainApp) {
+    return `WHATSAPP_SERVICE_URL (${origin}) returned the main inBox2Whatsapp web app HTML page (HTTP ${params.status}, ${contentType}) instead of JSON on ${cleanPath}. Deploy whatsapp-service/ as its own service (on Railway/Render, set Root Directory to "whatsapp-service") and point WHATSAPP_SERVICE_URL to that worker's URL.`;
+  }
+
+  const redirectNote = redirectOrigin ? `, redirected to ${redirectOrigin}` : '';
+  const detailText = title
+    ? ` (page title: "${title}")`
+    : body
+      ? `: "${body
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120)}"`
+      : ' (empty response body)';
+
+  return `WhatsApp worker at ${origin} returned non-JSON (HTTP ${params.status}, ${contentType}${redirectNote}) on ${cleanPath}${detailText}. Verify WHATSAPP_SERVICE_URL points directly to your running whatsapp-service/ deployment root URL.`;
+}
+
+export function extractWorkerErrorDetail(
+  status: number,
+  rawBody: string,
+  path: string,
+  baseUrl?: string
+): string {
+  const cleanPath = path.split('?')[0];
+  const hostLabel = baseUrl ? ` at ${safeOrigin(baseUrl)}` : '';
+  const trimmed = (rawBody || '').trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown; detail?: unknown };
+      const msg = [parsed.error, parsed.message, parsed.detail].find(
+        (val) => typeof val === 'string' && val.trim().length > 0
+      ) as string | undefined;
+      if (msg) {
+        return `WhatsApp worker${hostLabel} HTTP ${status} on ${cleanPath}: ${msg.trim().slice(0, 260)}`;
+      }
+    } catch {
+      // Non-JSON response (e.g., plain text or HTML from reverse proxy / Railway / Cloudflare)
+    }
+
+    const plain = trimmed
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 220);
+
+    if (plain) {
+      return `WhatsApp worker${hostLabel} HTTP ${status} on ${cleanPath}: ${plain}`;
+    }
+  }
+
+  if (status === 400) {
+    return `WhatsApp worker${hostLabel} rejected the request (HTTP 400 on ${cleanPath}). Verify WHATSAPP_SERVICE_URL points to the deployed worker root URL and uses the latest whatsapp-service/server.js.`;
+  }
+  if (status === 401 || status === 403) {
+    return `WhatsApp worker${hostLabel} authentication failed (HTTP ${status}). Verify WHATSAPP_SERVICE_SECRET matches exactly on both AI Studio and your deployed worker.`;
+  }
+  if (status === 404) {
+    return `WhatsApp worker${hostLabel} endpoint not found (HTTP 404 on ${cleanPath}). Verify WHATSAPP_SERVICE_URL points to the running whatsapp-service/ deployment root URL.`;
+  }
+  return `WhatsApp worker${hostLabel} error (HTTP ${status} on ${cleanPath}).`;
+}
+
+async function probeWorkerHealth(baseUrl: string): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${baseUrl}/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    if (!res.ok) return `Worker /health returned HTTP ${res.status}.`;
+    try {
+      const parsed = JSON.parse(text) as { ok?: unknown; status?: unknown };
+      if (parsed && typeof parsed.ok === 'boolean') {
+        return parsed.ok
+          ? 'Worker /health is reachable and healthy.'
+          : 'Worker /health reported ok: false.';
+      }
+      if (parsed && parsed.status === 'ok') {
+        return 'Worker /health returned {"status":"ok"} instead of {"ok":true} — Railway appears to be running an older or different build than whatsapp-service/server.js. Redeploy whatsapp-service/.';
+      }
+      return 'Worker /health returned unexpected JSON (not whatsapp-service/server.js).';
+    } catch {
+      const contentType = (res.headers.get('content-type') || 'unknown').split(';')[0].trim();
+      return `Worker /health also returned non-JSON (${contentType}), so this URL is not serving whatsapp-service/.`;
+    }
+  } catch {
+    return 'Worker /health could not be reached.';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function callWorker<T>(
@@ -61,37 +296,89 @@ async function callWorker<T>(
 ): Promise<T> {
   const cfg = getWhatsAppConfig();
   if (!cfg.configured || !cfg.baseUrl) {
-    throw new Error('SERVICE_UNCONFIGURED');
+    throw new Error(cfg.configError || 'SERVICE_UNCONFIGURED');
+  }
+  if (cfg.configError) {
+    throw new Error(cfg.configError);
+  }
+
+  const safeUserId = (options.userId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(safeUserId)) {
+    throw new Error('Invalid authenticated user identifier for WhatsApp session.');
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
 
   try {
+    // Only set Content-Type on requests that actually include a JSON body.
+    // Sending Content-Type: application/json on a bodyless GET triggers HTTP 400
+    // on several reverse proxies and HTTP parsers.
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'X-User-Id': options.userId,
+      Accept: 'application/json',
+      'X-User-Id': safeUserId,
+      Authorization: `Bearer ${cfg.secret}`,
     };
-    if (cfg.secret) {
-      headers.Authorization = `Bearer ${cfg.secret}`;
+
+    const hasBody = options.method === 'POST';
+    const payload = hasBody ? JSON.stringify({ ...(options.body || {}), userId: safeUserId }) : undefined;
+    if (hasBody) {
+      headers['Content-Type'] = 'application/json';
     }
 
     const res = await fetch(`${cfg.baseUrl}${path}`, {
       method: options.method,
       headers,
-      body: options.body ? JSON.stringify(options.body) : undefined,
+      body: payload,
       signal: controller.signal,
     });
 
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text();
     if (!res.ok) {
+      let detail = extractWorkerErrorDetail(res.status, rawText, path, cfg.baseUrl);
+      if (res.status === 400 || res.status === 404) {
+        const healthNote = await probeWorkerHealth(cfg.baseUrl);
+        if (healthNote) {
+          detail = `${detail} (${healthNote})`;
+        }
+      }
+      throw new Error(detail);
+    }
+
+    if (!rawText.trim()) {
       throw new Error(
-        (data as { error?: string; message?: string }).error ||
-          (data as { message?: string }).message ||
-          `WhatsApp worker error (${res.status})`
+        describeNonJsonResponse({
+          status: res.status,
+          contentType: res.headers.get('content-type') || '',
+          baseUrl: cfg.baseUrl,
+          finalUrl: res.url,
+          redirected: res.redirected,
+          rawBody: rawText,
+          path,
+          secret: cfg.secret,
+        })
       );
     }
-    return data as T;
+
+    try {
+      return JSON.parse(rawText) as T;
+    } catch {
+      let detail = describeNonJsonResponse({
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        baseUrl: cfg.baseUrl,
+        finalUrl: res.url,
+        redirected: res.redirected,
+        rawBody: rawText,
+        path,
+        secret: cfg.secret,
+      });
+      const healthNote = await probeWorkerHealth(cfg.baseUrl);
+      if (healthNote) {
+        detail = `${detail} (${healthNote})`;
+      }
+      throw new Error(detail);
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -99,7 +386,8 @@ async function callWorker<T>(
 
 export async function connectWhatsApp(userId: string): Promise<WhatsAppLiveState> {
   const cfg = getWhatsAppConfig();
-  if (!cfg.configured) return unconfiguredState();
+  if (!cfg.configured) return unconfiguredState(undefined, cfg.configError);
+  if (cfg.configError) return unconfiguredState(cfg.configError, cfg.configError);
 
   try {
     const data = await callWorker<Partial<WhatsAppLiveState>>('/internal/whatsapp/connect', {
@@ -139,7 +427,8 @@ export async function connectWhatsApp(userId: string): Promise<WhatsAppLiveState
 
 export async function getWhatsAppStatus(userId: string): Promise<WhatsAppLiveState> {
   const cfg = getWhatsAppConfig();
-  if (!cfg.configured) return unconfiguredState();
+  if (!cfg.configured) return unconfiguredState(undefined, cfg.configError);
+  if (cfg.configError) return unconfiguredState(cfg.configError, cfg.configError);
 
   try {
     const data = await callWorker<Partial<WhatsAppLiveState>>(
@@ -170,7 +459,7 @@ export async function getWhatsAppStatus(userId: string): Promise<WhatsAppLiveSta
       accountPhone: null,
       connectedAt: null,
       lastActiveAt: null,
-      message: 'WhatsApp Web worker is unreachable.',
+      message: 'WhatsApp Web worker returned an error.',
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -182,6 +471,7 @@ export async function getWhatsAppQr(userId: string): Promise<{
   qrCodeDataUrl: string | null;
   qrExpiresAt: string | null;
   message: string;
+  error: string | null;
 }> {
   const state = await getWhatsAppStatus(userId);
   return {
@@ -190,12 +480,14 @@ export async function getWhatsAppQr(userId: string): Promise<{
     qrCodeDataUrl: state.qrCodeDataUrl,
     qrExpiresAt: state.qrExpiresAt,
     message: state.error || state.message,
+    error: state.error,
   };
 }
 
 export async function disconnectWhatsApp(userId: string, logout = false): Promise<WhatsAppLiveState> {
   const cfg = getWhatsAppConfig();
-  if (!cfg.configured) return unconfiguredState();
+  if (!cfg.configured) return unconfiguredState(undefined, cfg.configError);
+  if (cfg.configError) return unconfiguredState(cfg.configError, cfg.configError);
 
   try {
     const data = await callWorker<Partial<WhatsAppLiveState>>('/internal/whatsapp/disconnect', {
@@ -250,7 +542,15 @@ export async function sendWhatsAppMessage(
       confirmed: false,
       status: 'failed',
       error:
+        cfg.configError ||
         'SERVICE_UNCONFIGURED: Personal WhatsApp Web worker is not connected. Deploy whatsapp-service/ and set WHATSAPP_SERVICE_URL.',
+    };
+  }
+  if (cfg.configError) {
+    return {
+      confirmed: false,
+      status: 'failed',
+      error: cfg.configError,
     };
   }
 

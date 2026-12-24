@@ -9,9 +9,11 @@ ENV NODE_ENV=production \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+COPY package*.json ./
+RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi
 COPY server.js ./
+
+EXPOSE 8080
 
 # Runs as root on purpose: Railway volumes are mounted root-owned.
 ENTRYPOINT ["/usr/bin/tini", "-s", "--"]

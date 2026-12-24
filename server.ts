@@ -103,7 +103,8 @@ async function verifyGoogleAccessToken(req: AuthenticatedRequest, res: Response,
 
 // Derive WhatsApp session key strictly from the verified Google account ID
 function resolveWhatsAppUserId(req: AuthenticatedRequest): string {
-  return (req.googleUser?.uid || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const raw = (req.googleUser?.uid || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  return raw;
 }
 
 // --- Public Health Endpoint ---
@@ -274,23 +275,43 @@ app.post('/api/ai/summarize', verifyGoogleAccessToken, async (req: Authenticated
 
 // --- Personal WhatsApp Web APIs (proxied to persistent whatsapp-service/) ---
 app.post('/api/whatsapp/connect', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const state = await connectWhatsApp(resolveWhatsAppUserId(req));
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const state = await connectWhatsApp(userId);
   res.json(state);
 });
 
 app.get('/api/whatsapp/status', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const state = await getWhatsAppStatus(resolveWhatsAppUserId(req));
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const state = await getWhatsAppStatus(userId);
   res.json(state);
 });
 
 app.get('/api/whatsapp/qr', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const qr = await getWhatsAppQr(resolveWhatsAppUserId(req));
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const qr = await getWhatsAppQr(userId);
   res.json(qr);
 });
 
 app.post('/api/whatsapp/disconnect', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
   const logout = Boolean((req.body as { logout?: boolean } | undefined)?.logout);
-  const state = await disconnectWhatsApp(resolveWhatsAppUserId(req), logout);
+  const state = await disconnectWhatsApp(userId, logout);
   res.json(state);
 });
 

@@ -106,13 +106,25 @@ export function SettingsView({
               Links your personal WhatsApp account using whatsapp-web.js QR authentication. No WhatsApp Business API required.
             </p>
           </div>
-          <span className="text-xs font-semibold text-[#0F172A]">
+          <span
+            className={`text-xs font-semibold ${
+              whatsappState?.status === 'connected'
+                ? 'text-[#15803D]'
+                : whatsappState?.status === 'error'
+                ? 'text-[#DC2626]'
+                : whatsappState?.status === 'qr_ready' || whatsappState?.status === 'connecting'
+                ? 'text-[#6D28D9]'
+                : 'text-[#0F172A]'
+            }`}
+          >
             {whatsappState?.status === 'connected'
               ? 'Connected'
               : whatsappState?.status === 'qr_ready'
               ? 'Scan QR Code'
               : whatsappState?.status === 'connecting'
-              ? 'Connecting'
+              ? 'Connecting...'
+              : whatsappState?.status === 'error'
+              ? 'Error'
               : whatsappState?.status === 'service_unconfigured'
               ? 'Worker Not Connected'
               : 'Disconnected'}
@@ -184,9 +196,18 @@ export function SettingsView({
           </div>
         )}
 
+        {/* Connecting Feedback */}
+        {whatsappState?.status === 'connecting' && !whatsappState.qrCodeDataUrl && (
+          <div className="p-3.5 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-xs text-[#4C1D95] flex items-center gap-2.5">
+            <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+            <span>{whatsappState.message || 'Starting WhatsApp Web browser session... This can take 10–20 seconds.'}</span>
+          </div>
+        )}
+
         {whatsappState?.error && (
-          <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]">
-            {whatsappState.error}
+          <div className="p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] space-y-1.5">
+            <p className="font-semibold">WhatsApp connection error</p>
+            <p className="break-words leading-relaxed">{whatsappState.error}</p>
           </div>
         )}
 
