@@ -1,0 +1,311 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    // Entity validators (no existing()/diff() inside validators)
+    function isValidUserProfile(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isNonEmptyString(data.name, 120)
+        && isNonEmptyString(data.email, 254)
+        && (!('photoUrl' in data) || isBoundedString(data.photoUrl, 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGmailConnection(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isBoundedString(data.gmailAddress, 254)
+        && data.connectionStatus in ['connected', 'disconnected', 'expired', 'error']
+        && (!('lastSyncTime' in data) || isBoundedString(data.lastSyncTime, 64))
+        && (!('historyId' in data) || isBoundedString(data.historyId, 128))
+        && (!('lastError' in data) || isBoundedString(data.lastError, 500))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmailRecord(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isValidId(data.emailId)
+        && isNonEmptyString(data.gmailMessageId, 128)
+        && (!('threadId' in data) || isBoundedString(data.threadId, 128))
+        && isBoundedString(data.sender, 200)
+        && isBoundedString(data.senderEmail, 254)
+        && (!('recipient' in data) || isBoundedString(data.recipient, 500))
+        && isBoundedString(data.subject, 500)
+        && (!('bodyPreview' in data) || isBoundedString(data.bodyPreview, 600))
+        && (!('bodyText' in data) || isBoundedString(data.bodyText, 20000))
+        && isBoundedString(data.receivedAt, 64)
+        && data.classification in ['CRITICAL', 'IMPORTANT', 'NORMAL', 'PROMOTIONS', 'SPAM']
+        && (!('userCorrected' in data) || data.userCorrected is bool)
+        && data.importanceScore is number && data.importanceScore >= 0 && data.importanceScore <= 100
+        && (!('urgency' in data) || data.urgency in ['critical', 'high', 'medium', 'low', 'none'])
+        && (!('aiSummary' in data) || isBoundedString(data.aiSummary, 1000))
+        && (!('reason' in data) || isBoundedString(data.reason, 1000))
+        && (!('actionRequired' in data) || isBoundedString(data.actionRequired, 500))
+        && (!('deadline' in data) || isBoundedString(data.deadline, 160))
+        && data.isSpam is bool
+        && (!('spamScore' in data) || (data.spamScore is number && data.spamScore >= 0 && data.spamScore <= 100))
+        && (!('spamSignals' in data) || (data.spamSignals is list && data.spamSignals.size() <= 15 && (data.spamSignals.size() == 0 || data.spamSignals[0] is string)))
+        && (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20 && (data.attachments.size() == 0 || data.attachments[0] is map)))
+        && data.aiStatus in ['analyzed', 'pending', 'error']
+        && (!('processedAt' in data) || isBoundedString(data.processedAt, 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWhatsAppSession(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.connectionStatus in ['connected', 'connecting', 'qr_ready', 'disconnected', 'error', 'service_unconfigured']
+        && (!('accountName' in data) || isBoundedString(data.accountName, 160))
+        && (!('accountPhone' in data) || isBoundedString(data.accountPhone, 64))
+        && (!('connectedAt' in data) || isBoundedString(data.connectedAt, 64))
+        && (!('lastActiveAt' in data) || isBoundedString(data.lastActiveAt, 64))
+        && (!('lastError' in data) || isBoundedString(data.lastError, 500))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationRecord(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isValidId(data.notificationId)
+        && isValidId(data.emailId)
+        && isNonEmptyString(data.gmailMessageId, 128)
+        && (!('sender' in data) || isBoundedString(data.sender, 200))
+        && (!('senderEmail' in data) || isBoundedString(data.senderEmail, 254))
+        && isBoundedString(data.subject, 500)
+        && data.priority in ['CRITICAL', 'IMPORTANT']
+        && (!('aiSummary' in data) || isBoundedString(data.aiSummary, 1000))
+        && (!('whatsappRecipient' in data) || isBoundedString(data.whatsappRecipient, 64))
+        && isNonEmptyString(data.messageContent, 4000)
+        && data.status in ['queued', 'sending', 'sent', 'failed', 'unknown']
+        && (!('permanentFailure' in data) || data.permanentFailure is bool)
+        && data.attempts is number && data.attempts >= 0 && data.attempts <= 20
+        && (!('errorDetails' in data) || isBoundedString(data.errorDetails, 500))
+        && (!('sentAt' in data) || isBoundedString(data.sentAt, 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.notificationPreferences is map
+        && data.notificationPreferences.keys().hasOnly([
+          'criticalAlerts', 'importantAlerts', 'normalAlerts', 'promotionsAlerts',
+          'autoSend', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'recipientPhone'
+        ])
+        && data.syncPreferences is map
+        && data.syncPreferences.keys().hasOnly(['autoSyncEnabled', 'intervalMinutes', 'maxEmailsPerSync'])
+        && data.aiPreferences is map
+        && data.aiPreferences.keys().hasOnly(['enabled', 'importanceThreshold', 'spamDetectionEnabled', 'summaryLength'])
+        && data.privacyPreferences is map
+        && data.privacyPreferences.keys().hasOnly(['storeFullBody', 'redactSensitivePreview'])
+        && (!('correctionHints' in data) || (data.correctionHints is list && data.correctionHints.size() <= 30 && (data.correctionHints.size() == 0 || data.correctionHints[0] is string)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Users (PII strictly isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().keys().hasAll(['userId', 'name', 'email', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'name', 'email', 'photoUrl', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidUserProfile(incoming());
+      allow update: if isVerifiedUser()
+        && isValidUserProfile(incoming())
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'photoUrl', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 2. Gmail connection metadata (never holds raw OAuth tokens)
+    match /gmail_connections/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().keys().hasAll(['userId', 'gmailAddress', 'connectionStatus', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'gmailAddress', 'connectionStatus', 'lastSyncTime', 'historyId', 'lastError', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidGmailConnection(incoming());
+      allow update: if isVerifiedUser()
+        && isValidGmailConnection(incoming())
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['gmailAddress', 'connectionStatus', 'lastSyncTime', 'historyId', 'lastError', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 3. Emails (strictly owner-scoped for get/list/create/update/delete)
+    match /emails/{emailId} {
+      allow get: if isValidId(emailId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(emailId)
+        && incoming().emailId == emailId
+        && incoming().keys().hasAll(['emailId', 'userId', 'gmailMessageId', 'sender', 'senderEmail', 'subject', 'receivedAt', 'classification', 'importanceScore', 'isSpam', 'aiStatus', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly([
+          'emailId', 'userId', 'gmailMessageId', 'threadId', 'sender', 'senderEmail', 'recipient',
+          'subject', 'bodyPreview', 'bodyText', 'receivedAt', 'classification', 'userCorrected',
+          'importanceScore', 'urgency', 'aiSummary', 'reason', 'actionRequired', 'deadline',
+          'isSpam', 'spamScore', 'spamSignals', 'attachments', 'aiStatus', 'processedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidEmailRecord(incoming());
+      allow update: if isVerifiedUser()
+        && isValidEmailRecord(incoming())
+        && isValidId(emailId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().emailId == existing().emailId
+        && incoming().gmailMessageId == existing().gmailMessageId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: AI analysis refresh
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'classification', 'importanceScore', 'urgency', 'aiSummary', 'reason',
+            'actionRequired', 'deadline', 'isSpam', 'spamScore', 'spamSignals',
+            'aiStatus', 'processedAt', 'updatedAt'
+          ]) ||
+          // Action: User manual classification/spam override
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'classification', 'isSpam', 'userCorrected', 'importanceScore', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(emailId) && existing().userId == request.auth.uid;
+    }
+
+    // 4. WhatsApp session status metadata (never holds session keys)
+    match /whatsapp_sessions/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().keys().hasAll(['userId', 'connectionStatus', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'connectionStatus', 'accountName', 'accountPhone', 'connectedAt', 'lastActiveAt', 'lastError', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidWhatsAppSession(incoming());
+      allow update: if isVerifiedUser()
+        && isValidWhatsAppSession(incoming())
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['connectionStatus', 'accountName', 'accountPhone', 'connectedAt', 'lastActiveAt', 'lastError', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 5. WhatsApp notifications history (strictly owner-scoped, deduplicated by notificationId)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(notificationId)
+        && incoming().notificationId == notificationId
+        && incoming().keys().hasAll(['notificationId', 'userId', 'emailId', 'gmailMessageId', 'subject', 'priority', 'messageContent', 'status', 'attempts', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly([
+          'notificationId', 'userId', 'emailId', 'gmailMessageId', 'sender', 'senderEmail',
+          'subject', 'priority', 'aiSummary', 'whatsappRecipient', 'messageContent', 'status',
+          'permanentFailure', 'attempts', 'errorDetails', 'sentAt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidNotificationRecord(incoming());
+      allow update: if isVerifiedUser()
+        && isValidNotificationRecord(incoming())
+        && isValidId(notificationId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().notificationId == existing().notificationId
+        && incoming().emailId == existing().emailId
+        && incoming().gmailMessageId == existing().gmailMessageId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'sent'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'permanentFailure', 'attempts', 'errorDetails', 'sentAt', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && existing().userId == request.auth.uid;
+    }
+
+    // 6. User settings
+    match /user_settings/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().keys().hasAll(['userId', 'notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'correctionHints', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidUserSettings(incoming());
+      allow update: if isVerifiedUser()
+        && isValidUserSettings(incoming())
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'correctionHints', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+  }
+}

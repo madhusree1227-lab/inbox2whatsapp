@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private authenticated user account profile stored per user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "email", "createdAt", "updatedAt"]
+    },
+    "GmailConnection": {
+      "title": "Gmail Connection Metadata",
+      "description": "Non-secret Gmail OAuth connection status and incremental sync checkpoint. Raw tokens are never stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gmailAddress": { "type": "string", "maxLength": 254 },
+        "connectionStatus": { "type": "string", "enum": ["connected", "disconnected", "expired", "error"] },
+        "lastSyncTime": { "type": "string", "maxLength": 64 },
+        "historyId": { "type": "string", "maxLength": 128 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "gmailAddress", "connectionStatus", "updatedAt"]
+    },
+    "EmailRecord": {
+      "title": "Email Record",
+      "description": "Synced Gmail message metadata, safe text content, AI classification, and spam detection signals.",
+      "type": "object",
+      "properties": {
+        "emailId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gmailMessageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "threadId": { "type": "string", "maxLength": 128 },
+        "sender": { "type": "string", "maxLength": 200 },
+        "senderEmail": { "type": "string", "maxLength": 254 },
+        "recipient": { "type": "string", "maxLength": 500 },
+        "subject": { "type": "string", "maxLength": 500 },
+        "bodyPreview": { "type": "string", "maxLength": 600 },
+        "bodyText": { "type": "string", "maxLength": 20000 },
+        "receivedAt": { "type": "string", "maxLength": 64 },
+        "classification": { "type": "string", "enum": ["CRITICAL", "IMPORTANT", "NORMAL", "PROMOTIONS", "SPAM"] },
+        "userCorrected": { "type": "boolean" },
+        "importanceScore": { "type": "number" },
+        "urgency": { "type": "string", "enum": ["critical", "high", "medium", "low", "none"] },
+        "aiSummary": { "type": "string", "maxLength": 1000 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "actionRequired": { "type": "string", "maxLength": 500 },
+        "deadline": { "type": "string", "maxLength": 160 },
+        "isSpam": { "type": "boolean" },
+        "spamScore": { "type": "number" },
+        "spamSignals": { "type": "array" },
+        "attachments": { "type": "array" },
+        "aiStatus": { "type": "string", "enum": ["analyzed", "pending", "error"] },
+        "processedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "emailId",
+        "userId",
+        "gmailMessageId",
+        "sender",
+        "senderEmail",
+        "subject",
+        "receivedAt",
+        "classification",
+        "importanceScore",
+        "isSpam",
+        "aiStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WhatsAppSession": {
+      "title": "WhatsApp Session Metadata",
+      "description": "Personal WhatsApp Web connection status metadata. Raw session keys remain solely on the Node.js WhatsApp service.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "connectionStatus": { "type": "string", "enum": ["connected", "connecting", "qr_ready", "disconnected", "error", "service_unconfigured"] },
+        "accountName": { "type": "string", "maxLength": 160 },
+        "accountPhone": { "type": "string", "maxLength": 64 },
+        "connectedAt": { "type": "string", "maxLength": 64 },
+        "lastActiveAt": { "type": "string", "maxLength": 64 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "connectionStatus", "updatedAt"]
+    },
+    "NotificationRecord": {
+      "title": "Notification Record",
+      "description": "History of WhatsApp alert attempts generated from important or critical emails, deduplicated by Gmail message ID.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "emailId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gmailMessageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sender": { "type": "string", "maxLength": 200 },
+        "senderEmail": { "type": "string", "maxLength": 254 },
+        "subject": { "type": "string", "maxLength": 500 },
+        "priority": { "type": "string", "enum": ["CRITICAL", "IMPORTANT"] },
+        "aiSummary": { "type": "string", "maxLength": 1000 },
+        "whatsappRecipient": { "type": "string", "maxLength": 64 },
+        "messageContent": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["queued", "sending", "sent", "failed", "unknown"] },
+        "permanentFailure": { "type": "boolean" },
+        "attempts": { "type": "number" },
+        "errorDetails": { "type": "string", "maxLength": 500 },
+        "sentAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "notificationId",
+        "userId",
+        "emailId",
+        "gmailMessageId",
+        "subject",
+        "priority",
+        "messageContent",
+        "status",
+        "attempts",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserSettings": {
+      "title": "User Settings",
+      "description": "Per-user notification, sync, AI classification, and privacy preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notificationPreferences": { "type": "object" },
+        "syncPreferences": { "type": "object" },
+        "aiPreferences": { "type": "object" },
+        "privacyPreferences": { "type": "object" },
+        "correctionHints": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "notificationPreferences",
+        "syncPreferences",
+        "aiPreferences",
+        "privacyPreferences",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents owned strictly by the matching Firebase Auth UID."
+    },
+    "/gmail_connections/{userId}": {
+      "schema": { "$ref": "#/entities/GmailConnection" },
+      "description": "Non-secret Gmail OAuth connection state and historyId sync checkpoint per user."
+    },
+    "/emails/{emailId}": {
+      "schema": { "$ref": "#/entities/EmailRecord" },
+      "description": "Fetched Gmail messages and AI classification/spam analysis results scoped by userId."
+    },
+    "/whatsapp_sessions/{userId}": {
+      "schema": { "$ref": "#/entities/WhatsAppSession" },
+      "description": "Non-secret personal WhatsApp Web connection state metadata per user."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationRecord" },
+      "description": "WhatsApp alert queue and delivery history deduplicated per user and Gmail message ID."
+    },
+    "/user_settings/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Per-user AI, notification, sync, and privacy settings."
+    }
+  }
+}

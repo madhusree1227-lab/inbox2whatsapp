@@ -1,0 +1,656 @@
+import { useEffect, useState } from 'react';
+import {
+  QrCode,
+  RefreshCw,
+  LogOut,
+  Send,
+  AlertTriangle,
+  Trash2,
+  Mail,
+  ShieldCheck,
+  Bell,
+  Save,
+} from 'lucide-react';
+import type {
+  GmailConnectionMeta,
+  UserSettings,
+  WhatsAppLiveState,
+} from '../types/app';
+import { ConfirmDialog } from './ConfirmDialog';
+
+interface SettingsViewProps {
+  settings: UserSettings;
+  gmailMeta: GmailConnectionMeta | null;
+  whatsappState: WhatsAppLiveState | null;
+  syncing: boolean;
+  whatsappBusy: boolean;
+  testingWhatsApp: boolean;
+  savingSettings: boolean;
+  onSaveSettings: (next: UserSettings) => void;
+  onSyncNow: () => void;
+  onReconnectGmail: () => void;
+  onConnectWhatsApp: () => void;
+  onRefreshWhatsApp: () => void;
+  onDisconnectWhatsApp: (logout: boolean) => void;
+  onTestWhatsApp: () => void;
+  onDeleteAllData: () => Promise<void>;
+  onLogout: () => void;
+}
+
+export function SettingsView({
+  settings,
+  gmailMeta,
+  whatsappState,
+  syncing,
+  whatsappBusy,
+  testingWhatsApp,
+  savingSettings,
+  onSaveSettings,
+  onSyncNow,
+  onReconnectGmail,
+  onConnectWhatsApp,
+  onRefreshWhatsApp,
+  onDisconnectWhatsApp,
+  onTestWhatsApp,
+  onDeleteAllData,
+  onLogout,
+}: SettingsViewProps) {
+  const [draft, setDraft] = useState<UserSettings>(settings);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmLogoutWaOpen, setConfirmLogoutWaOpen] = useState(false);
+  const [deletingData, setDeletingData] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  const handleDeleteConfirm = async () => {
+    setDeletingData(true);
+    try {
+      await onDeleteAllData();
+      setConfirmDeleteOpen(false);
+    } finally {
+      setDeletingData(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-4xl">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">Settings</h1>
+          <p className="text-sm text-[#64748B] mt-0.5">
+            Configure Gmail synchronization, personal WhatsApp Web QR linking, AI rules, and privacy.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => onSaveSettings(draft)}
+          disabled={savingSettings}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+        >
+          <Save className="w-4 h-4" />
+          {savingSettings ? 'Saving...' : 'Save Preferences'}
+        </button>
+      </div>
+
+      {/* Section 1: Personal WhatsApp Web QR Linking */}
+      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+              <QrCode className="w-5 h-5 text-[#6D28D9]" />
+              Personal WhatsApp Web (QR Code)
+            </h2>
+            <p className="text-xs text-[#64748B] mt-1">
+              Links your personal WhatsApp account using whatsapp-web.js QR authentication. No WhatsApp Business API required.
+            </p>
+          </div>
+          <span className="text-xs font-semibold text-[#0F172A]">
+            {whatsappState?.status === 'connected'
+              ? 'Connected'
+              : whatsappState?.status === 'qr_ready'
+              ? 'Scan QR Code'
+              : whatsappState?.status === 'connecting'
+              ? 'Connecting'
+              : whatsappState?.status === 'service_unconfigured'
+              ? 'Worker Not Connected'
+              : 'Disconnected'}
+          </span>
+        </div>
+
+        {/* Mandatory unofficial library disclosure */}
+        <div className="p-3.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#78350F] flex items-start gap-2.5 leading-relaxed">
+          <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+          <p>
+            <strong>Important disclosure:</strong> whatsapp-web.js is an unofficial third-party integration and is not endorsed by WhatsApp. It may stop working when WhatsApp Web updates or result in account restrictions. You can disconnect or log out at any time below.
+          </p>
+        </div>
+
+        {/* Unconfigured Worker Notice */}
+        {whatsappState?.status === 'service_unconfigured' && (
+          <div className="p-4 rounded-xl bg-[#F8F7FC] border border-[#E4E1EE] space-y-2 text-xs text-[#334155]">
+            <p className="font-semibold text-[#0F172A]">
+              Persistent WhatsApp Web worker required
+            </p>
+            <p className="leading-relaxed text-[#475569]">
+              This app does not display fake QR codes or simulate delivery. Running real personal WhatsApp Web sessions requires a persistent Node.js server with headless Chromium and durable disk storage. Deploy the included <code className="font-mono bg-[#EDE9FE] px-1 py-0.5 rounded">whatsapp-service/</code> Docker service and set these environment secrets:
+            </p>
+            <ul className="list-disc pl-5 space-y-1 font-mono text-[11px] text-[#4C1D95]">
+              <li>WHATSAPP_SERVICE_URL=https://your-whatsapp-worker.example.com</li>
+              <li>WHATSAPP_SERVICE_SECRET=your-shared-secret</li>
+            </ul>
+          </div>
+        )}
+
+        {/* Real QR Code Display */}
+        {whatsappState?.qrCodeDataUrl && whatsappState.status === 'qr_ready' && (
+          <div className="flex flex-col sm:flex-row items-center gap-6 p-5 rounded-xl bg-[#F8F7FC] border border-[#DDD6FE]">
+            <div className="bg-white p-3 rounded-xl border border-[#E4E1EE] shrink-0">
+              <img
+                src={whatsappState.qrCodeDataUrl}
+                alt="WhatsApp Web QR code for linking personal device"
+                className="w-52 h-52 block"
+              />
+            </div>
+            <div className="space-y-2 text-sm text-[#334155]">
+              <p className="font-semibold text-[#0F172A]">Scan with your phone</p>
+              <ol className="list-decimal pl-5 space-y-1 text-xs text-[#475569]">
+                <li>Open WhatsApp on your phone.</li>
+                <li>Tap <strong>Linked Devices</strong>.</li>
+                <li>Tap <strong>Link a Device</strong> and scan this QR code.</li>
+              </ol>
+              {whatsappState.qrExpiresAt && (
+                <p className="text-xs text-[#64748B] tabular-nums">
+                  Expires at {new Date(whatsappState.qrExpiresAt).toLocaleTimeString()}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Connected Account Info */}
+        {whatsappState?.status === 'connected' && (
+          <div className="p-4 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] text-xs text-[#166534] space-y-1">
+            <p className="font-semibold">
+              Connected: {whatsappState.accountName || 'Personal WhatsApp'}
+              {whatsappState.accountPhone ? ` (${whatsappState.accountPhone})` : ''}
+            </p>
+            {whatsappState.connectedAt && (
+              <p className="tabular-nums">
+                Connected since {new Date(whatsappState.connectedAt).toLocaleString()}
+              </p>
+            )}
+          </div>
+        )}
+
+        {whatsappState?.error && (
+          <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]">
+            {whatsappState.error}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={onConnectWhatsApp}
+            disabled={whatsappBusy}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors disabled:opacity-60 whitespace-nowrap"
+          >
+            <QrCode className="w-4 h-4" />
+            {whatsappState?.status === 'connected' ? 'Reconnect Session' : 'Connect Personal WhatsApp'}
+          </button>
+          <button
+            type="button"
+            onClick={onRefreshWhatsApp}
+            disabled={whatsappBusy}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${whatsappBusy ? 'animate-spin' : ''}`} />
+            Refresh Status / QR
+          </button>
+          <button
+            type="button"
+            onClick={onTestWhatsApp}
+            disabled={testingWhatsApp}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap"
+          >
+            <Send className="w-3.5 h-3.5 text-[#6D28D9]" />
+            Test WhatsApp Message
+          </button>
+          {whatsappState?.status === 'connected' && (
+            <>
+              <button
+                type="button"
+                onClick={() => onDisconnectWhatsApp(false)}
+                disabled={whatsappBusy}
+                className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
+              >
+                Disconnect
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmLogoutWaOpen(true)}
+                disabled={whatsappBusy}
+                className="px-3.5 py-2 rounded-lg border border-[#FECACA] text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap"
+              >
+                Logout Device
+              </button>
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* Section 2: Gmail Settings */}
+      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
+        <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+          <Mail className="w-5 h-5 text-[#6D28D9]" />
+          Gmail Synchronization
+        </h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+          <div>
+            <p className="text-xs text-[#64748B]">Connected Account</p>
+            <p className="font-medium text-[#0F172A] mt-0.5">
+              {gmailMeta?.gmailAddress || 'Not synced yet'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-[#64748B]">Last Successful Sync</p>
+            <p className="font-medium text-[#0F172A] mt-0.5 tabular-nums">
+              {gmailMeta?.lastSyncTime ? new Date(gmailMeta.lastSyncTime).toLocaleString() : 'Never'}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+          <label className="flex items-center gap-2.5 text-sm text-[#334155]">
+            <input
+              type="checkbox"
+              checked={draft.syncPreferences.autoSyncEnabled}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  syncPreferences: { ...draft.syncPreferences, autoSyncEnabled: e.target.checked },
+                })
+              }
+              className="rounded border-[#CCC6DE] accent-[#6D28D9]"
+            />
+            Auto-sync while open
+          </label>
+          <div>
+            <label htmlFor="sync-interval" className="block text-xs text-[#64748B] mb-1">
+              Sync interval (minutes)
+            </label>
+            <input
+              id="sync-interval"
+              type="number"
+              min={1}
+              max={60}
+              value={draft.syncPreferences.intervalMinutes}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  syncPreferences: {
+                    ...draft.syncPreferences,
+                    intervalMinutes: Number(e.target.value) || 5,
+                  },
+                })
+              }
+              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm tabular-nums"
+            />
+          </div>
+          <div>
+            <label htmlFor="sync-max" className="block text-xs text-[#64748B] mb-1">
+              Max emails per sync
+            </label>
+            <input
+              id="sync-max"
+              type="number"
+              min={5}
+              max={50}
+              value={draft.syncPreferences.maxEmailsPerSync}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  syncPreferences: {
+                    ...draft.syncPreferences,
+                    maxEmailsPerSync: Number(e.target.value) || 20,
+                  },
+                })
+              }
+              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm tabular-nums"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={onSyncNow}
+            disabled={syncing}
+            className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
+          >
+            {syncing ? 'Syncing...' : 'Sync Now'}
+          </button>
+          <button
+            type="button"
+            onClick={onReconnectGmail}
+            className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
+          >
+            Reconnect Gmail Account
+          </button>
+        </div>
+      </section>
+
+      {/* Section 3: AI Settings */}
+      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
+        <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+          <ShieldCheck className="w-5 h-5 text-[#6D28D9]" />
+          AI Classification &amp; Spam Detection
+        </h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <label className="flex items-center gap-2.5 text-sm text-[#334155]">
+            <input
+              type="checkbox"
+              checked={draft.aiPreferences.enabled}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  aiPreferences: { ...draft.aiPreferences, enabled: e.target.checked },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Enable Gemini AI classification
+          </label>
+          <label className="flex items-center gap-2.5 text-sm text-[#334155]">
+            <input
+              type="checkbox"
+              checked={draft.aiPreferences.spamDetectionEnabled}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  aiPreferences: { ...draft.aiPreferences, spamDetectionEnabled: e.target.checked },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Enable phishing &amp; spam indicators
+          </label>
+          <div>
+            <label htmlFor="ai-threshold" className="block text-xs text-[#64748B] mb-1 tabular-nums">
+              Important alert threshold: {draft.aiPreferences.importanceThreshold}/100
+            </label>
+            <input
+              id="ai-threshold"
+              type="range"
+              min={20}
+              max={95}
+              value={draft.aiPreferences.importanceThreshold}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  aiPreferences: {
+                    ...draft.aiPreferences,
+                    importanceThreshold: Number(e.target.value),
+                  },
+                })
+              }
+              className="w-full accent-[#6D28D9]"
+            />
+          </div>
+          <div>
+            <label htmlFor="ai-length" className="block text-xs text-[#64748B] mb-1">
+              AI summary length
+            </label>
+            <select
+              id="ai-length"
+              value={draft.aiPreferences.summaryLength}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  aiPreferences: {
+                    ...draft.aiPreferences,
+                    summaryLength: e.target.value as 'short' | 'medium' | 'detailed',
+                  },
+                })
+              }
+              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm bg-white"
+            >
+              <option value="short">Short (1 crisp sentence)</option>
+              <option value="medium">Medium (2 sentences)</option>
+              <option value="detailed">Detailed (3–4 sentences)</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 4: Notification Preferences */}
+      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
+        <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+          <Bell className="w-5 h-5 text-[#6D28D9]" />
+          Notification Preferences
+        </h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm text-[#334155]">
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.notificationPreferences.autoSend}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    autoSend: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Automatically send alerts after sync
+          </label>
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.notificationPreferences.criticalAlerts}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    criticalAlerts: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Alert on Critical emails
+          </label>
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.notificationPreferences.importantAlerts}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    importantAlerts: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Alert on Important emails
+          </label>
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.notificationPreferences.quietHoursEnabled}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    quietHoursEnabled: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Quiet hours for Important alerts
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+          <div>
+            <label htmlFor="wa-recipient" className="block text-xs text-[#64748B] mb-1">
+              Recipient phone (blank = self-chat)
+            </label>
+            <input
+              id="wa-recipient"
+              type="tel"
+              placeholder="e.g. 919876543210"
+              value={draft.notificationPreferences.recipientPhone}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    recipientPhone: e.target.value,
+                  },
+                })
+              }
+              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="qh-start" className="block text-xs text-[#64748B] mb-1">
+              Quiet hours start
+            </label>
+            <input
+              id="qh-start"
+              type="time"
+              value={draft.notificationPreferences.quietHoursStart}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    quietHoursStart: e.target.value,
+                  },
+                })
+              }
+              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm tabular-nums"
+            />
+          </div>
+          <div>
+            <label htmlFor="qh-end" className="block text-xs text-[#64748B] mb-1">
+              Quiet hours end
+            </label>
+            <input
+              id="qh-end"
+              type="time"
+              value={draft.notificationPreferences.quietHoursEnd}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    quietHoursEnd: e.target.value,
+                  },
+                })
+              }
+              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm tabular-nums"
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Section 5: Privacy & Account */}
+      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
+        <h2 className="text-base font-semibold text-[#0F172A]">Privacy &amp; Data Controls</h2>
+        <div className="space-y-2.5 text-sm text-[#334155]">
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.privacyPreferences.storeFullBody}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  privacyPreferences: {
+                    ...draft.privacyPreferences,
+                    storeFullBody: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Store full plain-text email bodies in Firestore (unchecked stores summaries &amp; previews only)
+          </label>
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.privacyPreferences.redactSensitivePreview}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  privacyPreferences: {
+                    ...draft.privacyPreferences,
+                    redactSensitivePreview: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Automatically redact card numbers and OTP codes from stored previews
+          </label>
+        </div>
+
+        <div className="pt-3 border-t border-[#E4E1EE] flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
+          >
+            <LogOut className="w-4 h-4" />
+            Sign Out
+          </button>
+          <button
+            type="button"
+            onClick={() => setConfirmDeleteOpen(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] text-xs font-medium text-[#B91C1C] hover:bg-[#FEE2E2] whitespace-nowrap"
+          >
+            <Trash2 className="w-4 h-4" />
+            Delete Application Data
+          </button>
+        </div>
+      </section>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title="Delete all application data?"
+        description="This permanently deletes your synced email metadata, AI classifications, WhatsApp notification history, and saved settings from Firestore. Your actual Gmail inbox is never modified."
+        confirmLabel="Delete My Data"
+        destructive
+        busy={deletingData}
+        onConfirm={handleDeleteConfirm}
+        onCancel={() => setConfirmDeleteOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmLogoutWaOpen}
+        title="Log out linked WhatsApp device?"
+        description="This unlinks your personal WhatsApp Web session from the worker. You will need to scan a new QR code to reconnect."
+        confirmLabel="Log Out Device"
+        destructive
+        busy={whatsappBusy}
+        onConfirm={() => {
+          setConfirmLogoutWaOpen(false);
+          onDisconnectWhatsApp(true);
+        }}
+        onCancel={() => setConfirmLogoutWaOpen(false)}
+      />
+    </div>
+  );
+}

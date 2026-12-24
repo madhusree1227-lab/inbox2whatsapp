@@ -1,0 +1,16 @@
+{
+  "name": "inbox2whatsapp-service",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Standalone persistent Node.js worker for personal WhatsApp Web QR authentication using whatsapp-web.js",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4",
+    "whatsapp-web.js": "^1.26.0"
+  }
+}

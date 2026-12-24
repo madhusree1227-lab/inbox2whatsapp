@@ -1,0 +1,6 @@
+{
+  "name": "inBox2Whatsapp",
+  "description": "Smart Gmail monitoring with AI email classification, spam detection, and personal WhatsApp Web QR alert automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
