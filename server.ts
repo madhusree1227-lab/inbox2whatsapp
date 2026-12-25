@@ -3,7 +3,6 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import rateLimit from 'express-rate-limit';
 import path from 'path';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import { classifyEmailWithGemini, isGeminiConfigured, summarizeEmailWithGemini } from './server/gemini';
 import { fetchGmailMessagesBatch, fetchGmailProfile, fetchSingleGmailMessage, GmailAuthError } from './server/gmail';
 import {
@@ -117,6 +116,13 @@ app.get('/api/health', (_req: Request, res: Response) => {
     whatsappConfigured: wa.configured,
     timestamp: new Date().toISOString(),
   });
+});
+
+// Deploy healthcheck: passes only when the web app and, if configured, the WhatsApp worker answer.
+app.get('/health', async (_req: Request, res: Response) => {
+  const { baseUrl } = getWhatsAppConfig();
+  const ok = !baseUrl || (await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok, () => false));
+  res.status(ok ? 200 : 503).json({ ok });
 });
 
 // --- Gmail APIs (require verified Google OAuth Bearer token) ---
@@ -360,6 +366,8 @@ app.use('/api', (_req: Request, res: Response) => {
 async function startServer() {
   if (!isProduction) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
+    // Imported here so production never loads Vite.
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

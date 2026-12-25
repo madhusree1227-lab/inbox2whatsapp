@@ -1,0 +1,10 @@
+.git
+.railway
+.env*
+**/node_modules
+dist
+build
+.sessions
+**/.sessions
+.wwebjs_auth
+**/.wwebjs_auth

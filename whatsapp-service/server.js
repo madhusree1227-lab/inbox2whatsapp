@@ -22,6 +22,8 @@ if (SECRET.length < 32) {
 }
 
 const PORT = Number(process.env.PORT || 8080);
+// start.mjs binds this to loopback when the worker shares a container with the web app.
+const HOST = process.env.HOST || '0.0.0.0';
 const rawMaxSessions = Number(process.env.MAX_SESSIONS || 1);
 const MAX_SESSIONS = Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1 ? Math.floor(rawMaxSessions) : 1;
 const SESSION_DIR = path.resolve(
@@ -1251,12 +1253,12 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: detail });
 });
 
-const server = app.listen(PORT, '0.0.0.0', (err) => {
+const server = app.listen(PORT, HOST, (err) => {
   if (err) {
     console.error(`[http] failed to listen: ${err.message}`);
     process.exit(1);
   }
-  console.log(`[http] listening on 0.0.0.0:${PORT}`);
+  console.log(`[http] listening on ${HOST}:${PORT}`);
   console.log(
     `[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} maxReconnects=${MAX_RECONNECTS} stabilityWindowMs=${STABILITY_WINDOW_MS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} wwebjs=${readPackageVersion('whatsapp-web.js')} puppeteer=${readPackageVersion('puppeteer')} secretConfigured=true`
   );
