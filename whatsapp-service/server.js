@@ -153,15 +153,33 @@ async function destroyClient(client, initialized, userId) {
   );
 }
 
-async function close(session) {
+const STALE_RESTART_MS = 90 * 1000;
+
+function clearStaleRestartFlag(session) {
+  if (!session?.restarting) return;
+  const ageMs = session.restartingSince ? Date.now() - session.restartingSince : 0;
+  if (ageMs > STALE_RESTART_MS && !session.retryTimer && !session.closingPromise) {
+    log(session.userId, `restart_flag_reset_stale ageMs=${ageMs}`);
+    session.restarting = false;
+    session.restartingSince = null;
+  }
+}
+
+async function close(session, { keepRestarting = false } = {}) {
+  if (!keepRestarting) {
+    session.restarting = false;
+    session.restartingSince = null;
+  }
   if (session.closingPromise) return session.closingPromise;
   session.closed = true;
   session.sendInFlight = false;
   session.sendInFlightStartedAt = null;
   clearTimeout(session.retryTimer);
+  session.retryTimer = null;
   const { client } = session;
   session.closingPromise = destroyClient(client, session.initialized, session.userId).finally(() => {
     session.client = null;
+    session.closingPromise = null;
   });
   return session.closingPromise;
 }
@@ -169,25 +187,52 @@ async function close(session) {
 /** Releases a session that ended by itself and reconnects it if it was linked. */
 function end(session, status, message, error = null) {
   if (session.closed) return;
-  const shouldAttemptReconnect = !shuttingDown && fs.existsSync(markerFile(session.userId)) && session.attempts < MAX_RECONNECTS;
+  const shouldAttemptReconnect =
+    !shuttingDown && fs.existsSync(markerFile(session.userId)) && session.attempts < MAX_RECONNECTS;
   session.restarting = shouldAttemptReconnect;
+  session.restartingSince = shouldAttemptReconnect ? Date.now() : null;
   update(session, status, message, error);
   withLock(session.userId, async () => {
-    if (sessions.get(session.userId) !== session) return;
-    await close(session);
+    if (sessions.get(session.userId) !== session) {
+      session.restarting = false;
+      session.restartingSince = null;
+      return;
+    }
+    await close(session, { keepRestarting: shouldAttemptReconnect });
     const attempts = session.attempts + 1;
     if (shuttingDown || !fs.existsSync(markerFile(session.userId)) || attempts > MAX_RECONNECTS) {
       session.restarting = false;
+      session.restartingSince = null;
+      if (attempts > MAX_RECONNECTS) {
+        log(session.userId, `restart_aborted max_reconnects=${MAX_RECONNECTS}`);
+        update(
+          session,
+          'error',
+          'WhatsApp Web session stopped after repeated restarts. Click Connect Personal WhatsApp to restart.',
+          error
+        );
+      }
       return;
     }
     const delayMs = attempts * 10000;
     log(session.userId, `restart_scheduled attempt=${attempts} delayMs=${delayMs} ${getRuntimeDiag()}`);
     session.retryTimer = setTimeout(() => {
+      session.retryTimer = null;
       withLock(session.userId, () => {
-        if (!shuttingDown && sessions.get(session.userId) === session && runningCount() < MAX_SESSIONS) {
-          log(session.userId, `restart_started attempt=${attempts}`);
-          start(session.userId, attempts);
+        if (shuttingDown || sessions.get(session.userId) !== session) {
+          session.restarting = false;
+          session.restartingSince = null;
+          return;
         }
+        if (runningCount() >= MAX_SESSIONS) {
+          session.restarting = false;
+          session.restartingSince = null;
+          log(session.userId, `restart_aborted max_sessions=${MAX_SESSIONS}`);
+          update(session, 'error', 'WhatsApp worker is at capacity. Click Connect to try again.');
+          return;
+        }
+        log(session.userId, `restart_started attempt=${attempts}`);
+        start(session.userId, attempts);
       });
     }, delayMs);
   });
@@ -199,7 +244,9 @@ function start(userId, attempts = 0) {
     attempts,
     closed: false,
     restarting: false,
+    restartingSince: null,
     closingPromise: null,
+    retryTimer: null,
     client: null,
     accountName: null,
     accountPhone: null,
@@ -365,8 +412,12 @@ function view(session) {
       error: null,
     };
   }
+  clearStaleRestartFlag(session);
   const effectiveStatus = session.restarting ? 'connecting' : session.status;
   const connected = effectiveStatus === 'connected';
+  const restartElapsedSec = session.restartingSince
+    ? Math.max(0, Math.round((Date.now() - session.restartingSince) / 1000))
+    : 0;
   return {
     status: effectiveStatus,
     restarting: Boolean(session.restarting),
@@ -377,7 +428,7 @@ function view(session) {
     connectedAt: connected ? session.connectedAt : null,
     lastActiveAt: session.lastActiveAt,
     message: session.restarting
-      ? 'WhatsApp Web session is restarting automatically. Please wait a moment...'
+      ? `WhatsApp Web session is restarting automatically (${restartElapsedSec}s elapsed). Click Reconnect Session if it stays here.`
       : session.message,
     error: session.error,
   };
@@ -517,6 +568,7 @@ app.post('/internal/whatsapp/send', async (req, res) => {
   }
 
   const session = sessions.get(req.userId);
+  clearStaleRestartFlag(session);
   if (session?.restarting) {
     return reject(
       409,
