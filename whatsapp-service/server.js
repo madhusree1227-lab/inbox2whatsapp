@@ -7,9 +7,13 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
 const express = require('express');
 const QRCode = require('qrcode');
 const { Client, LocalAuth } = require('whatsapp-web.js');
+
+const eventLoopMonitor = monitorEventLoopDelay({ resolution: 20 });
+eventLoopMonitor.enable();
 
 const SECRET = (process.env.WHATSAPP_SERVICE_SECRET || '').trim();
 if (SECRET.length < 32) {
@@ -75,42 +79,117 @@ function update(session, status, message, error = null) {
   log(session.userId, `${status}${error ? `: ${error}` : ''}`);
 }
 
-async function destroyClient(client, initialized) {
-  if (!client) return;
-  // Destroying before Chromium has launched would leave an orphaned browser.
-  if (!client.pupBrowser) {
-    await Promise.race([initialized, new Promise((r) => setTimeout(r, 8000).unref())]);
-    initialized.finally(() => client.destroy().catch(() => {}));
+function getRuntimeDiag() {
+  const mem = process.memoryUsage();
+  const elLagP99Ms = Number.isFinite(eventLoopMonitor.percentile(99))
+    ? Math.round(eventLoopMonitor.percentile(99) / 1e6)
+    : 0;
+  return `rssMb=${Math.round(mem.rss / 1024 / 1024)} heapMb=${Math.round(mem.heapUsed / 1024 / 1024)} elLagP99Ms=${elLagP99Ms}`;
+}
+
+function waitForProcessExit(proc, timeoutMs) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve(true);
   }
-  await client.destroy().catch((err) => console.error(`[whatsapp] destroy failed: ${err.message}`));
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      proc.removeListener('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    timer.unref?.();
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    proc.once('exit', onExit);
+  });
+}
+
+async function destroyClient(client, initialized, userId) {
+  if (!client) return;
+  const destroyStartedAt = Date.now();
+  // Destroying before Chromium has launched would leave an orphaned browser.
+  if (!client.pupBrowser && initialized) {
+    await Promise.race([initialized.catch(() => {}), new Promise((r) => setTimeout(r, 8000).unref())]);
+  }
+  const browser = client.pupBrowser;
+  const proc = browser?.process?.() || null;
+  const pid = proc?.pid ?? 'unknown';
+  let forcedKill = false;
+  log(userId, `destroy_started pid=${pid}`);
+
+  // Bound client.destroy() because browser.close() hangs on a frozen Chromium renderer.
+  await Promise.race([
+    client.destroy().catch((err) => log(userId, `destroy_error pid=${pid}: ${err?.message || err}`)),
+    new Promise((r) => setTimeout(r, 6000).unref()),
+  ]);
+
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // Process may have exited between check and kill
+    }
+    const exitedAfterTerm = await waitForProcessExit(proc, 3000);
+    if (!exitedAfterTerm && proc.exitCode === null && proc.signalCode === null) {
+      forcedKill = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // Already exited
+      }
+      await waitForProcessExit(proc, 2000);
+    }
+  }
+
+  // Ensure authStrategy releases any file handles even if browser.close() timed out.
+  await Promise.race([
+    client.authStrategy?.destroy?.().catch?.(() => {}),
+    new Promise((r) => setTimeout(r, 1000).unref()),
+  ]);
+  log(
+    userId,
+    `destroy_completed pid=${pid} forcedKill=${forcedKill} elapsedMs=${Date.now() - destroyStartedAt}`
+  );
 }
 
 async function close(session) {
+  if (session.closingPromise) return session.closingPromise;
   session.closed = true;
   session.sendInFlight = false;
   session.sendInFlightStartedAt = null;
   clearTimeout(session.retryTimer);
   const { client } = session;
-  await destroyClient(client, session.initialized);
-  session.client = null;
+  session.closingPromise = destroyClient(client, session.initialized, session.userId).finally(() => {
+    session.client = null;
+  });
+  return session.closingPromise;
 }
 
 /** Releases a session that ended by itself and reconnects it if it was linked. */
 function end(session, status, message, error = null) {
   if (session.closed) return;
+  const shouldAttemptReconnect = !shuttingDown && fs.existsSync(markerFile(session.userId)) && session.attempts < MAX_RECONNECTS;
+  session.restarting = shouldAttemptReconnect;
   update(session, status, message, error);
   withLock(session.userId, async () => {
     if (sessions.get(session.userId) !== session) return;
     await close(session);
     const attempts = session.attempts + 1;
-    if (shuttingDown || !fs.existsSync(markerFile(session.userId)) || attempts > MAX_RECONNECTS) return;
+    if (shuttingDown || !fs.existsSync(markerFile(session.userId)) || attempts > MAX_RECONNECTS) {
+      session.restarting = false;
+      return;
+    }
+    const delayMs = attempts * 10000;
+    log(session.userId, `restart_scheduled attempt=${attempts} delayMs=${delayMs} ${getRuntimeDiag()}`);
     session.retryTimer = setTimeout(() => {
       withLock(session.userId, () => {
         if (!shuttingDown && sessions.get(session.userId) === session && runningCount() < MAX_SESSIONS) {
+          log(session.userId, `restart_started attempt=${attempts}`);
           start(session.userId, attempts);
         }
       });
-    }, attempts * 10000);
+    }, delayMs);
   });
 }
 
@@ -119,6 +198,8 @@ function start(userId, attempts = 0) {
     userId,
     attempts,
     closed: false,
+    restarting: false,
+    closingPromise: null,
     client: null,
     accountName: null,
     accountPhone: null,
@@ -128,6 +209,7 @@ function start(userId, attempts = 0) {
     sendInFlight: false,
     sendInFlightStartedAt: null,
     consecutiveSendTimeouts: 0,
+    pageErrorCount: 0,
   };
   sessions.set(userId, session);
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
@@ -192,19 +274,25 @@ function start(userId, attempts = 0) {
 
   client.on('ready', () => {
     if (session.closed) return;
+    const wasRestart = session.attempts > 0;
+    const prevAttempts = session.attempts;
     session.waState = 'CONNECTED';
+    session.restarting = false;
     session.consecutiveSendTimeouts = 0;
     update(session, 'connected', 'Personal WhatsApp connected and ready.');
     session.attempts = 0;
     session.accountName = client.info?.pushname || 'Personal WhatsApp';
     session.accountPhone = client.info?.wid?.user ? `+${client.info.wid.user}` : null;
     session.connectedAt = session.lastActiveAt = new Date().toISOString();
-    const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+    const pid = client.pupBrowser?.process?.()?.pid ?? 'unknown';
     Promise.resolve(client.pupBrowser?.version?.())
       .catch(() => 'unknown')
       .then((browserVersion) => {
         if (!session.closed) {
-          log(userId, `ready_diag browser=${browserVersion || 'unknown'} rssMb=${rssMb}`);
+          log(
+            userId,
+            `${wasRestart ? `restart_completed attempt=${prevAttempts} ` : ''}ready_diag browser=${browserVersion || 'unknown'} pid=${pid} ${getRuntimeDiag()}`
+          );
         }
       });
     try {
@@ -230,10 +318,32 @@ function start(userId, attempts = 0) {
 
   session.initialized = client.initialize().then(
     () => {
-      client.pupBrowser?.once('disconnected', () => failed(new Error('Browser process exited')));
-      client.pupPage?.once('error', (pageErr) => failed(new Error(`Browser tab crashed: ${pageErr?.message || pageErr}`)));
+      const proc = client.pupBrowser?.process?.();
+      if (proc) {
+        proc.once('exit', (code, signal) => {
+          log(userId, `browser_process_exit pid=${proc.pid} code=${code} signal=${signal || 'none'} ${getRuntimeDiag()}`);
+        });
+      }
+      client.pupBrowser?.once('disconnected', () => {
+        log(userId, `browser_disconnected ${getRuntimeDiag()}`);
+        failed(new Error('Browser process exited'));
+      });
+      client.pupPage?.once('error', (pageErr) => {
+        log(userId, `page_crash ${getRuntimeDiag()}: ${pageErr?.message || pageErr}`);
+        failed(new Error(`Browser tab crashed: ${pageErr?.message || pageErr}`));
+      });
       client.pupPage?.once('close', () => {
-        if (!session.closed) failed(new Error('Browser tab closed unexpectedly'));
+        if (!session.closed) {
+          log(userId, `page_closed_unexpectedly ${getRuntimeDiag()}`);
+          failed(new Error('Browser tab closed unexpectedly'));
+        }
+      });
+      client.pupPage?.on('pageerror', (pageErr) => {
+        if (session.pageErrorCount < 5) {
+          session.pageErrorCount += 1;
+          const msg = String(pageErr?.message || pageErr).slice(0, 160);
+          log(userId, `page_js_error count=${session.pageErrorCount}: ${msg}`);
+        }
       });
     },
     failed,
@@ -403,18 +513,25 @@ app.post('/internal/whatsapp/send', async (req, res) => {
   }
 
   const session = sessions.get(req.userId);
+  if (session?.restarting) {
+    return reject(
+      409,
+      'WhatsApp Web session is restarting. Message was not sent — wait a moment and try again.',
+      { status: 'failed' }
+    );
+  }
   if (session?.status !== 'connected' || !session.client) {
-    return reject(409, 'Personal WhatsApp is not connected.', { status: 'failed' });
+    return reject(409, 'Personal WhatsApp is not connected. Message was not sent.', { status: 'failed' });
   }
 
   // Prevent concurrent Runtime.callFunctionOn evaluations from overloading the single Chromium page.
   if (session.sendInFlight) {
     const runningMs = session.sendInFlightStartedAt ? Date.now() - session.sendInFlightStartedAt : 0;
     if (runningMs < PUPPETEER_PROTOCOL_TIMEOUT_MS + 15000) {
-      log(req.userId, `send_rejected_busy runningMs=${runningMs}`);
+      log(req.userId, `send_rejected_busy runningMs=${runningMs} ${getRuntimeDiag()}`);
       return reject(
         409,
-        'Another WhatsApp send is still finishing in the browser. Wait a moment before retrying.',
+        'Another WhatsApp send is still finishing in the browser. Message was not sent — wait a moment before retrying.',
         { status: 'failed' }
       );
     }
@@ -552,19 +669,18 @@ app.post('/internal/whatsapp/send', async (req, res) => {
       const totalElapsedMs = Date.now() - startedAt;
       const sendElapsedMs = Date.now() - sendStartedAt;
       const isTimeout = err?.code === 'ETIMEDOUT' || /timed out/i.test(err?.message || '');
-      const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
       const bConn = session.client?.pupBrowser?.isConnected?.() ?? 'unknown';
       const pClosed = session.client?.pupPage?.isClosed?.() ?? 'unknown';
       log(
         req.userId,
-        `${isTimeout ? 'send_message_timeout' : 'send_message_failed'} sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs} rssMb=${rssMb} browserConnected=${bConn} pageClosed=${pClosed} errName=${err?.name || 'Error'}: ${err?.message || err}`
+        `${isTimeout ? 'send_message_timeout' : 'send_message_failed'} sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs} ${getRuntimeDiag()} browserConnected=${bConn} pageClosed=${pClosed} errName=${err?.name || 'Error'}: ${err?.message || err}`
       );
       if (isBrowserDisconnectedError(err)) {
         end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
       } else if (isTimeout) {
         session.consecutiveSendTimeouts = (session.consecutiveSendTimeouts || 0) + 1;
         if (session.consecutiveSendTimeouts >= MAX_CONSECUTIVE_SEND_TIMEOUTS) {
-          log(req.userId, `send_timeout_restarting_session consecutiveSendTimeouts=${session.consecutiveSendTimeouts} rssMb=${rssMb}`);
+          log(req.userId, `send_timeout_restarting_session consecutiveSendTimeouts=${session.consecutiveSendTimeouts} ${getRuntimeDiag()}`);
           end(session, 'disconnected', 'WhatsApp Web tab stopped responding during send. Restarting session automatically...');
         }
       }
