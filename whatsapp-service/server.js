@@ -365,16 +365,20 @@ function view(session) {
       error: null,
     };
   }
-  const connected = session.status === 'connected';
+  const effectiveStatus = session.restarting ? 'connecting' : session.status;
+  const connected = effectiveStatus === 'connected';
   return {
-    status: session.status,
+    status: effectiveStatus,
+    restarting: Boolean(session.restarting),
     qrCodeDataUrl: session.qrCodeDataUrl,
     qrExpiresAt: session.qrExpiresAt,
     accountName: connected ? session.accountName : null,
     accountPhone: connected ? session.accountPhone : null,
     connectedAt: connected ? session.connectedAt : null,
     lastActiveAt: session.lastActiveAt,
-    message: session.message,
+    message: session.restarting
+      ? 'WhatsApp Web session is restarting automatically. Please wait a moment...'
+      : session.message,
     error: session.error,
   };
 }

@@ -786,13 +786,17 @@ export default function App() {
             : 'Test alert confirmed sent to your personal WhatsApp!'
         );
       } else {
-        showToast(
-          'error',
+        const errText =
           result.error ||
-            (result.status === 'unknown'
-              ? 'Delivery status is unknown. Check your WhatsApp chat before retrying.'
-              : 'Test message could not be sent.')
-        );
+          (result.status === 'unknown'
+            ? 'Delivery status is unknown. Check your WhatsApp chat before retrying.'
+            : 'Test message could not be sent.');
+        showToast('error', errText);
+        if (/restarting|not connected|disconnected/i.test(errText)) {
+          loadLiveWhatsAppWithQr(accessToken)
+            .then(setWhatsAppState)
+            .catch(() => {});
+        }
       }
     } catch (err) {
       if (err instanceof ApiAuthError) {
