@@ -124,9 +124,10 @@ function start(userId, attempts = 0) {
     accountPhone: null,
     connectedAt: null,
     lastActiveAt: null,
+    waState: null,
     sendInFlight: false,
     sendInFlightStartedAt: null,
-    consecutiveStateTimeouts: 0,
+    consecutiveSendTimeouts: 0,
   };
   sessions.set(userId, session);
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
@@ -183,13 +184,29 @@ function start(userId, attempts = 0) {
     if (!session.closed) update(session, 'connecting', 'Authenticated. Syncing WhatsApp Web session...');
   });
 
+  client.on('change_state', (state) => {
+    if (session.closed) return;
+    session.waState = state;
+    log(userId, `wa_state=${state}`);
+  });
+
   client.on('ready', () => {
     if (session.closed) return;
+    session.waState = 'CONNECTED';
+    session.consecutiveSendTimeouts = 0;
     update(session, 'connected', 'Personal WhatsApp connected and ready.');
     session.attempts = 0;
     session.accountName = client.info?.pushname || 'Personal WhatsApp';
     session.accountPhone = client.info?.wid?.user ? `+${client.info.wid.user}` : null;
     session.connectedAt = session.lastActiveAt = new Date().toISOString();
+    const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+    Promise.resolve(client.pupBrowser?.version?.())
+      .catch(() => 'unknown')
+      .then((browserVersion) => {
+        if (!session.closed) {
+          log(userId, `ready_diag browser=${browserVersion || 'unknown'} rssMb=${rssMb}`);
+        }
+      });
     try {
       fs.writeFileSync(markerFile(userId), '', { mode: 0o600 });
     } catch (err) {
@@ -203,6 +220,7 @@ function start(userId, attempts = 0) {
   });
 
   client.on('disconnected', (reason) => {
+    session.waState = null;
     if (['LOGOUT', 'UNPAIRED', 'Max qrcode retries reached'].includes(reason)) forget(userId);
     end(session, 'disconnected', `Disconnected (${reason || 'closed'}). Click Connect to try again.`);
   });
@@ -211,7 +229,13 @@ function start(userId, attempts = 0) {
     end(session, 'error', 'Could not run the WhatsApp Web session.', err.message);
 
   session.initialized = client.initialize().then(
-    () => client.pupBrowser?.once('disconnected', () => failed(new Error('Browser process exited'))),
+    () => {
+      client.pupBrowser?.once('disconnected', () => failed(new Error('Browser process exited')));
+      client.pupPage?.once('error', (pageErr) => failed(new Error(`Browser tab crashed: ${pageErr?.message || pageErr}`)));
+      client.pupPage?.once('close', () => {
+        if (!session.closed) failed(new Error('Browser tab closed unexpectedly'));
+      });
+    },
     failed,
   );
   return session;
@@ -335,11 +359,10 @@ app.post('/internal/whatsapp/disconnect', async (req, res) => {
 });
 
 // Timeout hierarchy (must remain coordinated with server/whatsappProxy.ts and src/lib/apiClient.ts):
-// Worker state (15s) + lookup (15s) + send (45s) = 75s <= Proxy (82s) < Client (90s) < Puppeteer protocolTimeout (120s).
-const STATE_CHECK_TIMEOUT_MS = 15000;
+// Worker lookup (15s) + send (45s) = 60s <= Proxy (82s) < Client (90s) < Puppeteer protocolTimeout (120s).
 const NUMBER_LOOKUP_TIMEOUT_MS = 15000;
 const SEND_MESSAGE_TIMEOUT_MS = 45000;
-const MAX_CONSECUTIVE_STATE_TIMEOUTS = 3;
+const MAX_CONSECUTIVE_SEND_TIMEOUTS = 2;
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -415,49 +438,15 @@ app.post('/internal/whatsapp/send', async (req, res) => {
       end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
       return reject(409, 'WhatsApp Web browser disconnected. Please reconnect and try again.', { status: 'failed' });
     }
-    log(req.userId, `liveness_check_ok browserConnected=${browserConnected ?? 'unknown'} pageClosed=${pageClosed ?? 'unknown'}`);
-
-    const stateStartedAt = Date.now();
-    log(req.userId, 'state_check_started');
-    try {
-      const rawStatePromise = session.client.getState();
-      rawStatePromise.catch(() => {});
-      const waState = await withTimeout(rawStatePromise, STATE_CHECK_TIMEOUT_MS, 'WhatsApp state check');
-      session.consecutiveStateTimeouts = 0;
-      log(req.userId, `state_check_completed state=${waState || 'unknown'} elapsedMs=${Date.now() - stateStartedAt}`);
-      if (waState && waState !== 'CONNECTED') {
-        return reject(409, `WhatsApp Web session is not ready (state: ${waState}). Wait a moment or reconnect.`, {
-          status: 'failed',
-        });
-      }
-    } catch (err) {
-      const isTimeout = err?.code === 'ETIMEDOUT' || /timed out/i.test(err?.message || '');
-      const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
-      log(req.userId, `state_check_failed elapsedMs=${Date.now() - stateStartedAt} rssMb=${rssMb}: ${err.message}`);
-      if (isBrowserDisconnectedError(err)) {
-        end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
-        return reject(409, 'WhatsApp Web browser disconnected. Please reconnect and try again.', { status: 'failed' });
-      }
-      if (isTimeout) {
-        session.consecutiveStateTimeouts = (session.consecutiveStateTimeouts || 0) + 1;
-        if (session.consecutiveStateTimeouts >= MAX_CONSECUTIVE_STATE_TIMEOUTS) {
-          log(req.userId, `state_check_restarting_session consecutiveTimeouts=${session.consecutiveStateTimeouts}`);
-          end(session, 'disconnected', 'WhatsApp Web tab stopped responding. Restarting session automatically...');
-          return reject(
-            503,
-            'WhatsApp Web browser stopped responding after 3 attempts and is restarting automatically. Message was not sent — wait a moment and try again.',
-            { status: 'failed', timedOut: true }
-          );
-        }
-        return reject(
-          503,
-          `WhatsApp Web did not respond to state check within ${Math.round(STATE_CHECK_TIMEOUT_MS / 1000)}s (browser may still be syncing or low on CPU/RAM). Message was not sent.`,
-          { status: 'failed', timedOut: true }
-        );
-      }
-      return reject(503, `WhatsApp Web state check failed: ${err.message}. Message was not sent.`, {
-        status: 'failed',
-      });
+    // Event-driven state check (zero CDP call): avoids hanging on client.getState() when WhatsApp Web
+    // changes internal socket models or is momentarily busy processing background sync.
+    log(req.userId, `liveness_check_ok browserConnected=${browserConnected ?? 'unknown'} pageClosed=${pageClosed ?? 'unknown'} waState=${session.waState || 'unknown'}`);
+    if (session.waState && !['CONNECTED'].includes(session.waState)) {
+      return reject(
+        409,
+        `WhatsApp Web session is not ready (state: ${session.waState}). Message was not sent — wait a moment or reconnect.`,
+        { status: 'failed' }
+      );
     }
 
     const resolveStartedAt = Date.now();
@@ -546,6 +535,7 @@ app.post('/internal/whatsapp/send', async (req, res) => {
           status: 'unknown',
         });
       }
+      session.consecutiveSendTimeouts = 0;
       session.lastActiveAt = new Date().toISOString();
       log(
         req.userId,
@@ -562,12 +552,21 @@ app.post('/internal/whatsapp/send', async (req, res) => {
       const totalElapsedMs = Date.now() - startedAt;
       const sendElapsedMs = Date.now() - sendStartedAt;
       const isTimeout = err?.code === 'ETIMEDOUT' || /timed out/i.test(err?.message || '');
+      const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+      const bConn = session.client?.pupBrowser?.isConnected?.() ?? 'unknown';
+      const pClosed = session.client?.pupPage?.isClosed?.() ?? 'unknown';
       log(
         req.userId,
-        `${isTimeout ? 'send_message_timeout' : 'send_message_failed'} sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs} errName=${err?.name || 'Error'}: ${err?.message || err}`
+        `${isTimeout ? 'send_message_timeout' : 'send_message_failed'} sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs} rssMb=${rssMb} browserConnected=${bConn} pageClosed=${pClosed} errName=${err?.name || 'Error'}: ${err?.message || err}`
       );
       if (isBrowserDisconnectedError(err)) {
         end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
+      } else if (isTimeout) {
+        session.consecutiveSendTimeouts = (session.consecutiveSendTimeouts || 0) + 1;
+        if (session.consecutiveSendTimeouts >= MAX_CONSECUTIVE_SEND_TIMEOUTS) {
+          log(req.userId, `send_timeout_restarting_session consecutiveSendTimeouts=${session.consecutiveSendTimeouts} rssMb=${rssMb}`);
+          end(session, 'disconnected', 'WhatsApp Web tab stopped responding during send. Restarting session automatically...');
+        }
       }
       return reject(
         202,
