@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import path from 'path';
 import { z } from 'zod';
 import { classifyEmailWithGemini, isGeminiConfigured, summarizeEmailWithGemini } from './server/gemini';
@@ -13,6 +13,16 @@ import {
   getWhatsAppStatus,
   sendWhatsAppMessage,
 } from './server/whatsappProxy';
+import {
+  getPublicVapidConfig,
+  isPushConfigured,
+  registerUserSubscription,
+  sendWebPushToUser,
+  syncUserSubscriptions,
+  unregisterUserSubscription,
+  validatePushSubscriptionInput,
+} from './server/pushService';
+import { isValidPushEndpointUrl } from './src/utils/pushNotifications';
 
 interface AuthenticatedRequest extends Request {
   accessToken?: string;
@@ -23,7 +33,7 @@ interface AuthenticatedRequest extends Request {
 }
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.APP_PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 // Trust reverse proxy headers in Cloud Run / AI Studio preview environments
@@ -114,6 +124,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     aiConfigured: isGeminiConfigured(),
     whatsappMode: wa.mode,
     whatsappConfigured: wa.configured,
+    pushConfigured: isPushConfigured(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -356,6 +367,155 @@ app.post('/api/whatsapp/test-message', verifyGoogleAccessToken, async (req: Auth
   });
   const statusCode = result.confirmed ? 200 : result.status === 'unknown' ? 202 : 503;
   res.status(statusCode).json(result);
+});
+
+// --- Web Push (VAPID) APIs (require verified Google OAuth Bearer token) ---
+const pushSubSchema = z.object({
+  endpoint: z.string().min(12).max(2048),
+  keys: z.object({
+    p256dh: z.string().min(20).max(256),
+    auth: z.string().min(10).max(128),
+  }),
+  platform: z.string().max(64).optional(),
+});
+
+app.get('/api/push/public-key', verifyGoogleAccessToken, (_req: AuthenticatedRequest, res: Response) => {
+  res.json(getPublicVapidConfig());
+});
+
+app.post('/api/push/subscribe', verifyGoogleAccessToken, (req: AuthenticatedRequest, res: Response) => {
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const parsed = pushSubSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid push subscription payload.' });
+    return;
+  }
+  const validated = validatePushSubscriptionInput(parsed.data);
+  if (!validated) {
+    res.status(400).json({ error: 'Push subscription endpoint must be a valid HTTPS URL.' });
+    return;
+  }
+  registerUserSubscription(userId, validated);
+  res.json({ ok: true, registered: true });
+});
+
+app.post('/api/push/sync-subscriptions', verifyGoogleAccessToken, (req: AuthenticatedRequest, res: Response) => {
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const rawList = Array.isArray((req.body as { subscriptions?: unknown })?.subscriptions)
+    ? ((req.body as { subscriptions: unknown[] }).subscriptions).slice(0, 10)
+    : [];
+  const valid = rawList
+    .map((item) => validatePushSubscriptionInput(item))
+    .filter((item): item is NonNullable<typeof item> => Boolean(item));
+  syncUserSubscriptions(userId, valid);
+  res.json({ ok: true, syncedCount: valid.length });
+});
+
+app.post('/api/push/unsubscribe', verifyGoogleAccessToken, (req: AuthenticatedRequest, res: Response) => {
+  const userId = resolveWhatsAppUserId(req);
+  const endpoint = typeof (req.body as { endpoint?: unknown })?.endpoint === 'string'
+    ? String((req.body as { endpoint: string }).endpoint)
+    : '';
+  if (!userId || !isValidPushEndpointUrl(endpoint)) {
+    res.status(400).json({ error: 'Invalid subscription endpoint.' });
+    return;
+  }
+  const removed = unregisterUserSubscription(userId, endpoint);
+  res.json({ ok: true, removed });
+});
+
+const pushDispatchSchema = z.object({
+  emailId: z.string().min(1).max(128),
+  gmailMessageId: z.string().min(1).max(128),
+  sender: z.string().max(200),
+  subject: z.string().max(500),
+  preview: z.string().max(400).default(''),
+  priority: z.enum(['CRITICAL', 'IMPORTANT', 'NORMAL']),
+  receivedAt: z.string().max(64).default(''),
+  subscriptions: z.array(pushSubSchema).max(10).optional(),
+});
+
+app.post('/api/push/dispatch', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const parsed = pushDispatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid push notification payload.' });
+    return;
+  }
+  const d = parsed.data;
+  const receivedAt = d.receivedAt || new Date().toISOString();
+  const timeLabel = Number.isNaN(new Date(receivedAt).getTime())
+    ? 'Just now'
+    : new Date(receivedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const prefix = d.priority === 'CRITICAL' ? 'CRITICAL' : d.priority === 'IMPORTANT' ? 'Important' : 'New Email';
+  const validSubs = (d.subscriptions || [])
+    .map((s) => validatePushSubscriptionInput(s))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+  const result = await sendWebPushToUser(
+    userId,
+    {
+      title: `${prefix}: ${d.subject}`.slice(0, 140),
+      body: [`From: ${d.sender}`, d.preview, timeLabel].filter(Boolean).join('\n').slice(0, 280),
+      priority: d.priority,
+      sender: d.sender,
+      subject: d.subject,
+      preview: d.preview,
+      receivedAt,
+      emailId: d.emailId,
+      gmailMessageId: d.gmailMessageId,
+      tag: `inbox2wa-${d.gmailMessageId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`,
+      url: `/?openEmail=${encodeURIComponent(d.emailId)}`,
+    },
+    { dedupKey: d.gmailMessageId, subscriptions: validSubs }
+  );
+  res.status(result.ok || result.status === 'skipped' ? 200 : result.status === 'unconfigured' ? 503 : 200).json(result);
+});
+
+app.post('/api/push/test', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
+  const userId = resolveWhatsAppUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
+    return;
+  }
+  const rawSubs = Array.isArray((req.body as { subscriptions?: unknown })?.subscriptions)
+    ? ((req.body as { subscriptions: unknown[] }).subscriptions).slice(0, 10)
+    : [];
+  const validSubs = rawSubs
+    .map((s) => validatePushSubscriptionInput(s))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+  const now = new Date().toISOString();
+  const result = await sendWebPushToUser(
+    userId,
+    {
+      title: 'inBox2Whatsapp Test Alert',
+      body: `From: inBox2Whatsapp\nPush notifications are active on this device.\n${new Date(now).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`,
+      priority: 'IMPORTANT',
+      sender: 'inBox2Whatsapp',
+      subject: 'Test Push Notification',
+      preview: 'Push notifications are active on this device.',
+      receivedAt: now,
+      emailId: '',
+      gmailMessageId: `test-${Date.now()}`,
+      tag: 'inbox2wa-test-alert',
+      url: '/',
+    },
+    { subscriptions: validSubs, isTest: true }
+  );
+  res.status(result.status === 'unconfigured' ? 503 : 200).json(result);
 });
 
 // Unknown API routes return clean JSON 404

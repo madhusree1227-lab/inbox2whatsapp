@@ -138,7 +138,8 @@ service cloud.firestore {
         && data.notificationPreferences is map
         && data.notificationPreferences.keys().hasOnly([
           'criticalAlerts', 'importantAlerts', 'normalAlerts', 'promotionsAlerts',
-          'autoSend', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'recipientPhone'
+          'autoSend', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'recipientPhone',
+          'pushEnabled', 'soundEnabled', 'soundPreset', 'criticalSoundPreset'
         ])
         && data.syncPreferences is map
         && data.syncPreferences.keys().hasOnly(['autoSyncEnabled', 'intervalMinutes', 'maxEmailsPerSync'])
@@ -318,6 +319,105 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'correctionHints', 'updatedAt']);
       allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isValidInAppAlert(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isValidId(data.alertId)
+        && isValidId(data.emailId)
+        && isNonEmptyString(data.gmailMessageId, 128)
+        && isBoundedString(data.sender, 200)
+        && isBoundedString(data.senderEmail, 254)
+        && isBoundedString(data.subject, 500)
+        && data.priority in ['CRITICAL', 'IMPORTANT', 'NORMAL']
+        && isBoundedString(data.preview, 400)
+        && isBoundedString(data.receivedAt, 64)
+        && data.read is bool
+        && data.pushStatus in ['sent', 'skipped', 'failed', 'unconfigured', 'no_subscription']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPushSubscription(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isValidId(data.subscriptionId)
+        && isNonEmptyString(data.endpoint, 2048)
+        && data.keys is map
+        && data.keys.keys().hasOnly(['p256dh', 'auth'])
+        && isNonEmptyString(data.keys.p256dh, 256)
+        && isNonEmptyString(data.keys.auth, 128)
+        && isBoundedString(data.platform, 64)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 7. In-app & Web Push alert history (strictly owner-scoped, deduplicated by alertId)
+    match /in_app_alerts/{alertId} {
+      allow get: if isValidId(alertId) && isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(alertId))
+      );
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(alertId)
+        && isOwnedPrefixedId(alertId)
+        && incoming().alertId == alertId
+        && incoming().keys().hasAll([
+          'alertId', 'userId', 'emailId', 'gmailMessageId', 'sender', 'senderEmail',
+          'subject', 'priority', 'preview', 'receivedAt', 'read', 'pushStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'alertId', 'userId', 'emailId', 'gmailMessageId', 'sender', 'senderEmail',
+          'subject', 'priority', 'preview', 'receivedAt', 'read', 'pushStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidInAppAlert(incoming());
+      allow update: if isVerifiedUser()
+        && isValidInAppAlert(incoming())
+        && isValidId(alertId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().alertId == existing().alertId
+        && incoming().emailId == existing().emailId
+        && incoming().gmailMessageId == existing().gmailMessageId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'pushStatus', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(alertId) && existing().userId == request.auth.uid;
+    }
+
+    // 8. Web Push subscriptions (strictly owner-scoped; never shared across accounts)
+    match /push_subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(subscriptionId))
+      );
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(subscriptionId)
+        && isOwnedPrefixedId(subscriptionId)
+        && incoming().subscriptionId == subscriptionId
+        && incoming().keys().hasAll(['subscriptionId', 'userId', 'endpoint', 'keys', 'platform', 'active', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['subscriptionId', 'userId', 'endpoint', 'keys', 'platform', 'active', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidPushSubscription(incoming());
+      allow update: if isVerifiedUser()
+        && isValidPushSubscription(incoming())
+        && isValidId(subscriptionId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().subscriptionId == existing().subscriptionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['endpoint', 'keys', 'platform', 'active', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(subscriptionId) && existing().userId == request.auth.uid;
     }
   }
 }

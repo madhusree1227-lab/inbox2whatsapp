@@ -10,12 +10,23 @@ import {
   ShieldCheck,
   Bell,
   Save,
+  Volume2,
+  BellRing,
+  BellOff,
 } from 'lucide-react';
 import type {
+  CriticalSoundPreset,
   GmailConnectionMeta,
+  SoundPreset,
   UserSettings,
   WhatsAppLiveState,
 } from '../types/app';
+import {
+  CRITICAL_SOUND_OPTIONS,
+  STANDARD_SOUND_OPTIONS,
+} from '../utils/notificationSound';
+import type { BrowserPushCapabilities } from '../utils/pushNotifications';
+import { PWAInstallButton } from './PWAInstallButton';
 import { ConfirmDialog } from './ConfirmDialog';
 
 export interface WhatsAppTestResult {
@@ -37,12 +48,21 @@ interface SettingsViewProps {
   testingWhatsApp: boolean;
   savingSettings: boolean;
   onSaveSettings: (next: UserSettings) => void;
-  onSyncNow: () => void;
+  onSyncNow: (force?: boolean) => void;
   onReconnectGmail: () => void;
   onConnectWhatsApp: () => void;
   onRefreshWhatsApp: () => void;
   onDisconnectWhatsApp: (logout: boolean) => void;
   onTestWhatsApp: () => void;
+  pushCapabilities: BrowserPushCapabilities;
+  pushConfigured: boolean;
+  pushBusy: boolean;
+  pushSubscribed: boolean;
+  testingPush: boolean;
+  onEnablePush: () => void;
+  onDisablePush: () => void;
+  onTestPush: () => void;
+  onTestSound: (preset: SoundPreset | CriticalSoundPreset, isCritical: boolean) => void;
   onDeleteAllData: () => Promise<void>;
   onLogout: () => void;
 }
@@ -63,6 +83,15 @@ export function SettingsView({
   onRefreshWhatsApp,
   onDisconnectWhatsApp,
   onTestWhatsApp,
+  pushCapabilities,
+  pushConfigured,
+  pushBusy,
+  pushSubscribed,
+  testingPush,
+  onEnablePush,
+  onDisablePush,
+  onTestPush,
+  onTestSound,
   onDeleteAllData,
   onLogout,
 }: SettingsViewProps) {
@@ -405,11 +434,19 @@ export function SettingsView({
         <div className="flex flex-wrap gap-2.5 pt-2">
           <button
             type="button"
-            onClick={onSyncNow}
+            onClick={() => onSyncNow(false)}
             disabled={syncing}
             className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
           >
-            {syncing ? 'Syncing...' : 'Sync Now'}
+            {syncing ? 'Syncing...' : 'Sync Now (Check New)'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onSyncNow(true)}
+            disabled={syncing}
+            className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
+          >
+            {syncing ? 'Syncing...' : 'Full Inbox Resync'}
           </button>
           <button
             type="button"
@@ -504,30 +541,197 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Section 4: Notification Preferences */}
-      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
-        <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
-          <Bell className="w-5 h-5 text-[#6D28D9]" />
-          Notification Preferences
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm text-[#334155]">
-          <label className="flex items-center gap-2.5">
-            <input
-              type="checkbox"
-              checked={draft.notificationPreferences.autoSend}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  notificationPreferences: {
-                    ...draft.notificationPreferences,
-                    autoSend: e.target.checked,
-                  },
-                })
+      {/* Section 4: Notification Preferences (Web Push, Sound & Priority Rules) */}
+      <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+              <Bell className="w-5 h-5 text-[#6D28D9]" />
+              Desktop, Mobile Push &amp; Alert Preferences
+            </h2>
+            <p className="text-xs text-[#64748B] mt-1">
+              Receive real-time banners, sound alerts, and OS push notifications on desktop, Android Chrome, and installed iPhone Home Screen web apps.
+            </p>
+          </div>
+          <span
+            className={`text-xs font-semibold ${
+              pushSubscribed && pushCapabilities.permission === 'granted'
+                ? 'text-[#15803D]'
+                : pushCapabilities.permission === 'denied'
+                  ? 'text-[#DC2626]'
+                  : 'text-[#64748B]'
+            }`}
+          >
+            {pushSubscribed && pushCapabilities.permission === 'granted'
+              ? 'Push Active'
+              : pushCapabilities.permission === 'denied'
+                ? 'Permission Blocked'
+                : pushCapabilities.requiresIOSInstall
+                  ? 'Install on iPhone Required'
+                  : !pushCapabilities.supported
+                    ? 'Not Supported'
+                    : 'Not Enabled'}
+          </span>
+        </div>
+
+        {/* Browser Push Status & Controls */}
+        <div className="p-4 rounded-xl bg-[#F8F7FC] border border-[#E4E1EE] space-y-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {pushSubscribed && pushCapabilities.permission === 'granted' ? (
+              <button
+                type="button"
+                onClick={onDisablePush}
+                disabled={pushBusy}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#E4E1EE] bg-white text-xs font-medium text-[#334155] hover:bg-[#FEF2F2] hover:text-[#B91C1C] transition-colors whitespace-nowrap disabled:opacity-60"
+              >
+                <BellOff className="w-4 h-4" />
+                {pushBusy ? 'Disabling...' : 'Disable Push Notifications'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onEnablePush}
+                disabled={pushBusy || !pushCapabilities.supported}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                <BellRing className="w-4 h-4" />
+                {pushBusy ? 'Enabling...' : 'Enable Notifications'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onTestPush}
+              disabled={testingPush || !pushSubscribed || !pushConfigured}
+              title={
+                !pushConfigured
+                  ? 'Set VAPID keys on the server first'
+                  : !pushSubscribed
+                    ? 'Enable notifications first'
+                    : undefined
               }
-              className="accent-[#6D28D9]"
-            />
-            Automatically send alerts after sync
-          </label>
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] bg-white text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <Bell className="w-3.5 h-3.5 text-[#6D28D9]" />
+              {testingPush ? 'Sending...' : 'Test Notification'}
+            </button>
+            <PWAInstallButton />
+          </div>
+
+          {pushCapabilities.permission === 'denied' && (
+            <p className="text-xs text-[#991B1B] leading-relaxed">
+              Notifications are blocked by your browser. Click the site settings/lock icon in your address bar, change Notifications to <strong>Allow</strong>, and refresh.
+            </p>
+          )}
+          {pushCapabilities.requiresIOSInstall && (
+            <p className="text-xs text-[#4C1D95] leading-relaxed">
+              On iPhone or iPad, tap <strong>Share → Add to Home Screen</strong> in Safari, then open the installed app to enable Web Push notifications.
+            </p>
+          )}
+          {!pushConfigured && (
+            <p className="text-xs text-[#78350F] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg p-2.5 leading-relaxed">
+              Server VAPID keys are not configured yet. In-app alert banners, unread badges, and sounds work now; set <code className="font-mono">VAPID_PUBLIC_KEY</code>, <code className="font-mono">VAPID_PRIVATE_KEY</code>, and <code className="font-mono">VAPID_SUBJECT</code> in server secrets to activate background Web Push delivery.
+            </p>
+          )}
+        </div>
+
+        {/* Sound Controls */}
+        <div className="space-y-3 pt-1 border-t border-[#E4E1EE]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2.5 text-sm font-medium text-[#0F172A]">
+              <input
+                type="checkbox"
+                checked={draft.notificationPreferences.soundEnabled}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    notificationPreferences: {
+                      ...draft.notificationPreferences,
+                      soundEnabled: e.target.checked,
+                    },
+                  })
+                }
+                className="accent-[#6D28D9]"
+              />
+              Enable notification sound
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onTestSound(draft.notificationPreferences.soundPreset, false)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-[#6D28D9]" />
+                Test Sound
+              </button>
+              <button
+                type="button"
+                onClick={() => onTestSound(draft.notificationPreferences.criticalSoundPreset, true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#FECACA] text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Test Critical Sound
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="standard-sound" className="block text-xs text-[#64748B] mb-1">
+                Standard email sound (Important / Normal)
+              </label>
+              <select
+                id="standard-sound"
+                value={draft.notificationPreferences.soundPreset}
+                disabled={!draft.notificationPreferences.soundEnabled}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    notificationPreferences: {
+                      ...draft.notificationPreferences,
+                      soundPreset: e.target.value as SoundPreset,
+                    },
+                  })
+                }
+                className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm bg-white disabled:opacity-50"
+              >
+                {STANDARD_SOUND_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="critical-sound" className="block text-xs text-[#64748B] mb-1">
+                Critical email alert sound
+              </label>
+              <select
+                id="critical-sound"
+                value={draft.notificationPreferences.criticalSoundPreset}
+                disabled={!draft.notificationPreferences.soundEnabled}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    notificationPreferences: {
+                      ...draft.notificationPreferences,
+                      criticalSoundPreset: e.target.value as CriticalSoundPreset,
+                    },
+                  })
+                }
+                className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm bg-white disabled:opacity-50"
+              >
+                {CRITICAL_SOUND_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Priority Alert Toggles */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm text-[#334155] pt-2 border-t border-[#E4E1EE]">
           <label className="flex items-center gap-2.5">
             <input
               type="checkbox"
@@ -543,7 +747,7 @@ export function SettingsView({
               }
               className="accent-[#6D28D9]"
             />
-            Alert on Critical emails
+            Critical Email Alerts
           </label>
           <label className="flex items-center gap-2.5">
             <input
@@ -560,9 +764,43 @@ export function SettingsView({
               }
               className="accent-[#6D28D9]"
             />
-            Alert on Important emails
+            Important Email Alerts
           </label>
           <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.notificationPreferences.normalAlerts}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    normalAlerts: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Normal Email Alerts (optional)
+          </label>
+          <label className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={draft.notificationPreferences.autoSend}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    autoSend: e.target.checked,
+                  },
+                })
+              }
+              className="accent-[#6D28D9]"
+            />
+            Auto-send WhatsApp alerts after sync
+          </label>
+          <label className="flex items-center gap-2.5 sm:col-span-2">
             <input
               type="checkbox"
               checked={draft.notificationPreferences.quietHoursEnabled}
@@ -577,7 +815,7 @@ export function SettingsView({
               }
               className="accent-[#6D28D9]"
             />
-            Quiet hours for Important alerts
+            Quiet hours for Important WhatsApp alerts (Spam never triggers alerts or sounds)
           </label>
         </div>
 

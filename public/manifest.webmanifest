@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "inBox2Whatsapp",
+  "short_name": "inBox2WA",
+  "description": "Smart Gmail monitoring with AI email classification, spam detection, Web Push alerts, and personal WhatsApp automation.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F8F7FC",
+  "theme_color": "#6D28D9",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

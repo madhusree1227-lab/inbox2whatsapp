@@ -215,9 +215,15 @@ export async function fetchGmailMessagesBatch(
     }
   }
 
-  console.log(
-    `[gmail sync] mode=${syncMode} profileTotal=${profile.messagesTotal} candidates=${rawIdCount} fetched=${messages.length} skipped=${skippedCount} failed=${failedCount}`
-  );
+  if (failedCount > 0) {
+    console.warn(
+      `[gmail sync] mode=${syncMode} profileTotal=${profile.messagesTotal} candidates=${rawIdCount} fetched=${messages.length} skipped=${skippedCount} issues=${failedCount}`
+    );
+  } else {
+    console.log(
+      `[gmail sync] mode=${syncMode} profileTotal=${profile.messagesTotal} candidates=${rawIdCount} fetched=${messages.length} skipped=${skippedCount}`
+    );
+  }
 
   return {
     profile,

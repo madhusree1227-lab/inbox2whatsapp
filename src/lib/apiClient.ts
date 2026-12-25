@@ -201,3 +201,70 @@ export async function sendTestWhatsAppApi(
 }> {
   return postWhatsAppSend('/api/whatsapp/test-message', token, { recipientPhone: recipientPhone || '' });
 }
+
+export interface PushDispatchApiResult {
+  ok: boolean;
+  configured: boolean;
+  duplicate: boolean;
+  sentCount: number;
+  failedCount: number;
+  expiredEndpoints: string[];
+  status: 'sent' | 'skipped' | 'failed' | 'unconfigured' | 'no_subscription';
+  error?: string;
+}
+
+export async function fetchPushPublicKey(token: string): Promise<{
+  configured: boolean;
+  publicKey: string | null;
+  message: string;
+}> {
+  return apiRequest('/api/push/public-key', token);
+}
+
+export async function registerPushSubscriptionApi(
+  token: string,
+  subscription: { endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }
+): Promise<{ ok: boolean; registered: boolean }> {
+  return apiRequest('/api/push/subscribe', token, { method: 'POST', body: subscription });
+}
+
+export async function syncPushSubscriptionsApi(
+  token: string,
+  subscriptions: Array<{ endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }>
+): Promise<{ ok: boolean; syncedCount: number }> {
+  return apiRequest('/api/push/sync-subscriptions', token, {
+    method: 'POST',
+    body: { subscriptions },
+  });
+}
+
+export async function unregisterPushSubscriptionApi(
+  token: string,
+  endpoint: string
+): Promise<{ ok: boolean; removed: boolean }> {
+  return apiRequest('/api/push/unsubscribe', token, { method: 'POST', body: { endpoint } });
+}
+
+export async function dispatchPushAlertApi(
+  token: string,
+  payload: {
+    emailId: string;
+    gmailMessageId: string;
+    sender: string;
+    subject: string;
+    preview: string;
+    priority: 'CRITICAL' | 'IMPORTANT' | 'NORMAL';
+    receivedAt: string;
+    subscriptions?: Array<{ endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }>;
+  }
+): Promise<PushDispatchApiResult> {
+  return apiRequest('/api/push/dispatch', token, { method: 'POST', body: payload });
+}
+
+export async function sendTestPushApi(
+  token: string,
+  subscriptions?: Array<{ endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }>
+): Promise<PushDispatchApiResult> {
+  return apiRequest('/api/push/test', token, { method: 'POST', body: { subscriptions: subscriptions || [] } });
+}
+

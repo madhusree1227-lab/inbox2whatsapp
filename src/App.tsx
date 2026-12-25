@@ -17,12 +17,16 @@ import type { User } from 'firebase/auth';
 import {
   DEFAULT_USER_SETTINGS,
   type AppView,
+  type CriticalSoundPreset,
   type EmailClassification,
   type EmailRecord,
   type GmailConnectionMeta,
   type GmailSyncStats,
   type HealthStatus,
+  type InAppAlertRecord,
   type NotificationRecord,
+  type SoundPreset,
+  type StoredPushSubscription,
   type UserSettings,
   type WhatsAppLiveState,
 } from './types/app';
@@ -33,14 +37,21 @@ import {
   logoutUser,
 } from './lib/firebase';
 import {
+  clearAllInAppAlerts,
   deleteAllUserData,
+  deletePushSubscription,
   loadEmails,
   loadGmailConnection,
+  loadInAppAlerts,
   loadNotifications,
+  loadPushSubscriptions,
   loadUserSettings,
+  markAllInAppAlertsRead,
+  markInAppAlertRead,
   overrideEmailClassification,
   saveEmailRecord,
   saveGmailConnection,
+  saveInAppAlert,
   saveNotificationRecord,
   saveUserSettings,
   saveWhatsAppSessionMeta,
@@ -51,13 +62,22 @@ import {
   classifyEmailApi,
   connectWhatsAppApi,
   disconnectWhatsAppApi,
+  dispatchPushAlertApi,
   fetchHealth,
   fetchWhatsAppStatus,
   fetchWhatsAppQr,
+  sendTestPushApi,
   sendTestWhatsAppApi,
   sendWhatsAppMessageApi,
   syncGmailInbox,
+  syncPushSubscriptionsApi,
 } from './lib/apiClient';
+import {
+  disableBrowserPushNotifications,
+  enableBrowserPushNotifications,
+  getActiveBrowserPushSubscription,
+  registerNotificationServiceWorker,
+} from './lib/pushClient';
 import {
   buildEmailDocId,
   buildNotificationId,
@@ -65,8 +85,22 @@ import {
   formatWhatsAppAlertMessage,
   isPermanentWhatsAppError,
 } from './utils/notificationFormatter';
+import {
+  buildAlertId,
+  buildSubscriptionId,
+  detectBrowserPushCapabilities,
+  evaluateAlertPriority,
+  formatAlertTime,
+  type BrowserPushCapabilities,
+} from './utils/pushNotifications';
+import {
+  playEmailAlertSound,
+  playPresetSound,
+  unlockNotificationAudio,
+} from './utils/notificationSound';
 import { redactSensitiveSnippets } from './utils/emailParser';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SignedOutView } from './components/SignedOutView';
 import { DashboardView } from './components/DashboardView';
 import { EmailsView } from './components/EmailsView';
@@ -103,7 +137,21 @@ export default function App() {
   const [whatsappState, setWhatsAppState] = useState<WhatsAppLiveState | null>(null);
   const [emails, setEmails] = useState<EmailRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [alerts, setAlerts] = useState<InAppAlertRecord[]>([]);
+  const [alertBanners, setAlertBanners] = useState<InAppAlertRecord[]>([]);
+  const [pushSubs, setPushSubs] = useState<StoredPushSubscription[]>([]);
+  const [pushCaps, setPushCaps] = useState<BrowserPushCapabilities>(() =>
+    detectBrowserPushCapabilities()
+  );
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
   const [selectedEmail, setSelectedEmail] = useState<EmailRecord | null>(null);
+  const [pendingOpenEmailId, setPendingOpenEmailId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('openEmail');
+  });
 
   const [syncing, setSyncing] = useState(false);
   const [lastSyncStats, setLastSyncStats] = useState<GmailSyncStats | null>(null);
@@ -116,6 +164,52 @@ export default function App() {
   const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
+  const bannerTimersRef = useRef<Map<string, number>>(new Map());
+  const alertsRef = useRef<InAppAlertRecord[]>([]);
+  const pushSubsRef = useRef<StoredPushSubscription[]>([]);
+
+  useEffect(() => {
+    alertsRef.current = alerts;
+  }, [alerts]);
+
+  useEffect(() => {
+    pushSubsRef.current = pushSubs;
+  }, [pushSubs]);
+
+  const dismissBanner = useCallback((alertId: string) => {
+    setAlertBanners((prev) => prev.filter((b) => b.alertId !== alertId));
+    const timer = bannerTimersRef.current.get(alertId);
+    if (timer) {
+      window.clearTimeout(timer);
+      bannerTimersRef.current.delete(alertId);
+    }
+  }, []);
+
+  const pushBanner = useCallback(
+    (alert: InAppAlertRecord) => {
+      setAlertBanners((prev) => {
+        const deduped = prev.filter((b) => b.gmailMessageId !== alert.gmailMessageId);
+        return [alert, ...deduped].slice(0, 3);
+      });
+      if (alert.priority !== 'CRITICAL') {
+        const existing = bannerTimersRef.current.get(alert.alertId);
+        if (existing) window.clearTimeout(existing);
+        const timer = window.setTimeout(() => {
+          dismissBanner(alert.alertId);
+        }, 10000);
+        bannerTimersRef.current.set(alert.alertId, timer);
+      }
+    },
+    [dismissBanner]
+  );
+
+  useEffect(() => {
+    const timers = bannerTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   const showToast = useCallback((kind: 'success' | 'info' | 'error', text: string) => {
     setToast({ kind, text });
@@ -130,26 +224,126 @@ export default function App() {
     setAuthNotice(message);
   }, []);
 
+  // Unlock Web Audio after the user's first interaction to respect browser autoplay rules
+  useEffect(() => {
+    const unlock = () => {
+      void unlockNotificationAudio();
+    };
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('keydown', unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Register Service Worker, inspect push state, and listen for notification clicks / foreground pushes
+  useEffect(() => {
+    let active = true;
+    const refreshCaps = async () => {
+      const caps = detectBrowserPushCapabilities();
+      if (active) setPushCaps(caps);
+      await registerNotificationServiceWorker();
+      const sub = await getActiveBrowserPushSubscription();
+      if (active) setPushSubscribed(Boolean(sub));
+    };
+    void refreshCaps();
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | {
+            type?: string;
+            emailId?: string;
+            gmailMessageId?: string;
+            sender?: string;
+            subject?: string;
+            preview?: string;
+            priority?: 'CRITICAL' | 'IMPORTANT' | 'NORMAL';
+            receivedAt?: string;
+          }
+        | undefined;
+      if (!msg?.type) return;
+
+      if (msg.type === 'INBOX2WA_OPEN_EMAIL' && (msg.emailId || msg.gmailMessageId)) {
+        setPendingOpenEmailId(msg.emailId || msg.gmailMessageId || null);
+      } else if (msg.type === 'INBOX2WA_PUSH_RECEIVED' && msg.gmailMessageId) {
+        const exists = alertsRef.current.some((a) => a.gmailMessageId === msg.gmailMessageId);
+        if (!exists) {
+          const incoming: InAppAlertRecord = {
+            alertId: `push_${msg.gmailMessageId}`.slice(0, 128),
+            userId: '',
+            emailId: msg.emailId || '',
+            gmailMessageId: msg.gmailMessageId,
+            sender: msg.sender || 'New Email',
+            senderEmail: '',
+            subject: msg.subject || '(No subject)',
+            priority: msg.priority || 'IMPORTANT',
+            preview: msg.preview || '',
+            receivedAt: msg.receivedAt || new Date().toISOString(),
+            read: false,
+            pushStatus: 'sent',
+          };
+          setAlerts((prev) =>
+            prev.some((a) => a.gmailMessageId === incoming.gmailMessageId) ? prev : [incoming, ...prev]
+          );
+          pushBanner(incoming);
+        }
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+    return () => {
+      active = false;
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
+  }, [pushBanner]);
+
   useEffect(() => {
     fetchHealth()
       .then(setHealth)
-      .catch(() => setHealth({ ok: false, aiConfigured: false, whatsappMode: 'unconfigured', whatsappConfigured: false, timestamp: new Date().toISOString() }));
+      .catch(() =>
+        setHealth({
+          ok: false,
+          aiConfigured: false,
+          pushConfigured: false,
+          whatsappMode: 'unconfigured',
+          whatsappConfigured: false,
+          timestamp: new Date().toISOString(),
+        })
+      );
   }, []);
 
   const hydrateUserData = useCallback(async (signedInUser: User, token: string) => {
     await upsertUserProfile(signedInUser);
-    const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, liveWa] = await Promise.all([
-      loadUserSettings(signedInUser.uid),
-      loadGmailConnection(signedInUser.uid),
-      loadEmails(signedInUser.uid, 150),
-      loadNotifications(signedInUser.uid, 150),
-      fetchWhatsAppStatus(token).catch(() => null),
-    ]);
+    const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa] =
+      await Promise.all([
+        loadUserSettings(signedInUser.uid),
+        loadGmailConnection(signedInUser.uid),
+        loadEmails(signedInUser.uid, 150),
+        loadNotifications(signedInUser.uid, 150),
+        loadInAppAlerts(signedInUser.uid, 150).catch(() => []),
+        loadPushSubscriptions(signedInUser.uid).catch(() => []),
+        fetchWhatsAppStatus(token).catch(() => null),
+      ]);
     setSettings(loadedSettings);
     setGmailMeta(loadedGmail);
     setEmails(loadedEmails);
     setNotifications(loadedNotifs);
+    setAlerts(loadedAlerts);
+    setPushSubs(loadedSubs);
     if (liveWa) setWhatsAppState(liveWa);
+
+    setPushCaps(detectBrowserPushCapabilities());
+    const activeBrowserSub = await getActiveBrowserPushSubscription();
+    setPushSubscribed(Boolean(activeBrowserSub));
+
+    if (loadedSubs.length > 0) {
+      void syncPushSubscriptionsApi(token, loadedSubs).catch(() => {});
+    }
   }, []);
 
   useEffect(() => {
@@ -200,6 +394,10 @@ export default function App() {
     setReturningUserEmail(null);
     setEmails([]);
     setNotifications([]);
+    setAlerts([]);
+    setAlertBanners([]);
+    setPushSubs([]);
+    setPushSubscribed(false);
     setGmailMeta(null);
     setWhatsAppState(null);
     setLastTestResult(null);
@@ -320,17 +518,126 @@ export default function App() {
     [loadLiveWhatsAppWithQr, notifications, showToast, whatsappState?.status]
   );
 
-  const handleSyncNow = useCallback(async () => {
+  const cleanupExpiredPushEndpoints = useCallback(
+    async (userId: string, expiredEndpoints: string[]) => {
+      if (!expiredEndpoints.length) return;
+      const expiredSet = new Set(expiredEndpoints);
+      setPushSubs((prev) => prev.filter((s) => !expiredSet.has(s.endpoint)));
+      await Promise.allSettled(
+        expiredEndpoints.map((ep) => deletePushSubscription(buildSubscriptionId(userId, ep)))
+      );
+      const activeBrowserSub = await getActiveBrowserPushSubscription();
+      if (activeBrowserSub && expiredSet.has(activeBrowserSub.endpoint)) {
+        await activeBrowserSub.unsubscribe().catch(() => {});
+        setPushSubscribed(false);
+      }
+    },
+    []
+  );
+
+  const dispatchInboxAndPushAlert = useCallback(
+    async (
+      email: EmailRecord,
+      currentUser: User,
+      token: string,
+      activeSettings: UserSettings
+    ) => {
+      const evaluation = evaluateAlertPriority(
+        email,
+        activeSettings.notificationPreferences,
+        activeSettings.aiPreferences.importanceThreshold
+      );
+      if (!evaluation.notify || !evaluation.priority) return;
+
+      const alertId = buildAlertId(currentUser.uid, email.gmailMessageId);
+      const alreadyExists = alertsRef.current.some(
+        (a) => a.alertId === alertId || a.gmailMessageId === email.gmailMessageId
+      );
+      if (alreadyExists) return;
+
+      const preview = (email.aiSummary || email.bodyPreview || '').slice(0, 260);
+      const baseAlert: InAppAlertRecord = {
+        alertId,
+        userId: currentUser.uid,
+        emailId: email.emailId,
+        gmailMessageId: email.gmailMessageId,
+        sender: email.sender || email.senderEmail || 'Unknown sender',
+        senderEmail: email.senderEmail,
+        subject: email.subject || '(No subject)',
+        priority: evaluation.priority,
+        preview,
+        receivedAt: email.receivedAt || new Date().toISOString(),
+        read: false,
+        pushStatus: 'skipped',
+      };
+
+      // Deduplicated sound playback & immediate clickable banner
+      void playEmailAlertSound({
+        gmailMessageId: email.gmailMessageId,
+        priority: evaluation.priority,
+        soundEnabled: activeSettings.notificationPreferences.soundEnabled,
+        soundPreset: activeSettings.notificationPreferences.soundPreset,
+        criticalSoundPreset: activeSettings.notificationPreferences.criticalSoundPreset,
+      });
+      pushBanner(baseAlert);
+
+      // Web Push delivery (server-side VAPID; never exposes private keys)
+      let pushStatus: InAppAlertRecord['pushStatus'] = 'skipped';
+      const currentCaps = detectBrowserPushCapabilities();
+      if (activeSettings.notificationPreferences.pushEnabled) {
+        if (!health?.pushConfigured) {
+          pushStatus = 'unconfigured';
+        } else if (pushSubsRef.current.length === 0 && (!pushSubscribed || currentCaps.permission !== 'granted')) {
+          pushStatus = 'no_subscription';
+        } else {
+          try {
+            const pushResult = await dispatchPushAlertApi(token, {
+              emailId: email.emailId,
+              gmailMessageId: email.gmailMessageId,
+              sender: baseAlert.sender,
+              subject: baseAlert.subject,
+              preview,
+              priority: evaluation.priority,
+              receivedAt: baseAlert.receivedAt,
+              subscriptions: pushSubsRef.current,
+            });
+            pushStatus = pushResult.status;
+            if (pushResult.expiredEndpoints?.length) {
+              void cleanupExpiredPushEndpoints(currentUser.uid, pushResult.expiredEndpoints);
+            }
+          } catch (err) {
+            if (err instanceof ApiAuthError) throw err;
+            pushStatus = 'failed';
+          }
+        }
+      }
+
+      const finalAlert: InAppAlertRecord = { ...baseAlert, pushStatus };
+      setAlerts((prev) => {
+        const filtered = prev.filter(
+          (a) => a.alertId !== alertId && a.gmailMessageId !== email.gmailMessageId
+        );
+        return [finalAlert, ...filtered];
+      });
+      setAlertBanners((prev) =>
+        prev.map((b) => (b.alertId === alertId ? finalAlert : b))
+      );
+      await saveInAppAlert(finalAlert).catch(() => {});
+    },
+    [cleanupExpiredPushEndpoints, health?.pushConfigured, pushBanner, pushSubscribed]
+  );
+
+  const handleSyncNow = useCallback(async (force = false) => {
     if (!user || !accessToken || syncing) return;
     setSyncing(true);
     try {
       const activeSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
       const knownIds = emails.map((e) => e.gmailMessageId);
-      const forceFullSync = knownIds.length === 0;
+      const forceFullSync = force === true || knownIds.length === 0;
       const syncResp = await syncGmailInbox(accessToken, {
         historyId: forceFullSync ? undefined : gmailMeta?.historyId || undefined,
         maxResults: activeSettings.syncPreferences.maxEmailsPerSync,
-        knownMessageIds: knownIds,
+        knownMessageIds: forceFullSync ? [] : knownIds,
         forceFullSync,
       });
 
@@ -431,6 +738,14 @@ export default function App() {
 
         if (record.aiStatus === 'analyzed') {
           try {
+            await dispatchInboxAndPushAlert(record, user, accessToken, activeSettings);
+          } catch (alertErr) {
+            if (alertErr instanceof ApiAuthError) throw alertErr;
+            if (apiErrors.length < 5) {
+              apiErrors.push(`Alert error: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`);
+            }
+          }
+          try {
             await dispatchEmailNotification(record, user, accessToken, activeSettings, false);
           } catch (notifErr) {
             if (notifErr instanceof ApiAuthError) throw notifErr;
@@ -523,7 +838,18 @@ export default function App() {
     } finally {
       setSyncing(false);
     }
-  }, [user, accessToken, syncing, settings, emails, gmailMeta, dispatchEmailNotification, handleAuthExpiry, showToast]);
+  }, [
+    user,
+    accessToken,
+    syncing,
+    settings,
+    emails,
+    gmailMeta,
+    dispatchEmailNotification,
+    dispatchInboxAndPushAlert,
+    handleAuthExpiry,
+    showToast,
+  ]);
 
   // Optional auto-sync timer when enabled in user settings
   useEffect(() => {
@@ -857,11 +1183,164 @@ export default function App() {
     }
   };
 
+  const handleEnablePush = async () => {
+    if (!user || !accessToken) return;
+    setPushBusy(true);
+    try {
+      await unlockNotificationAudio();
+      const result = await enableBrowserPushNotifications(user.uid, accessToken);
+      setPushCaps(detectBrowserPushCapabilities());
+      if (result.ok && result.subscription) {
+        setPushSubscribed(true);
+        setPushSubs((prev) => {
+          const rest = prev.filter((s) => s.subscriptionId !== result.subscription!.subscriptionId);
+          return [result.subscription!, ...rest];
+        });
+        const baseSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
+        const nextSettings: UserSettings = {
+          ...baseSettings,
+          notificationPreferences: {
+            ...baseSettings.notificationPreferences,
+            pushEnabled: true,
+          },
+        };
+        setSettings(nextSettings);
+        await saveUserSettings(nextSettings).catch(() => {});
+        showToast('success', 'Desktop & mobile push notifications enabled.');
+      } else {
+        setPushSubscribed(Boolean(await getActiveBrowserPushSubscription()));
+        showToast('info', result.error || 'Could not enable push notifications.');
+      }
+    } catch (err) {
+      if (err instanceof ApiAuthError) {
+        handleAuthExpiry(err.message);
+        return;
+      }
+      showToast('error', err instanceof Error ? err.message : 'Failed to enable push notifications.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    if (!user || !accessToken) return;
+    setPushBusy(true);
+    try {
+      const result = await disableBrowserPushNotifications(user.uid, accessToken);
+      const remainingBrowserSub = await getActiveBrowserPushSubscription();
+      setPushSubscribed(Boolean(remainingBrowserSub));
+      setPushSubs([]);
+      const baseSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
+      const nextSettings: UserSettings = {
+        ...baseSettings,
+        notificationPreferences: {
+          ...baseSettings.notificationPreferences,
+          pushEnabled: false,
+        },
+      };
+      setSettings(nextSettings);
+      await saveUserSettings(nextSettings).catch(() => {});
+      if (result.ok) {
+        showToast('success', 'Push notifications disabled for this browser.');
+      } else {
+        showToast('error', result.error || 'Failed to disable push notifications.');
+      }
+    } catch (err) {
+      if (err instanceof ApiAuthError) {
+        handleAuthExpiry(err.message);
+        return;
+      }
+      showToast('error', err instanceof Error ? err.message : 'Failed to disable push notifications.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    if (!user || !accessToken) return;
+    const caps = detectBrowserPushCapabilities();
+    setPushCaps(caps);
+    if (caps.permission !== 'granted') {
+      showToast('info', 'Grant notification permission first using Enable Notifications.');
+      return;
+    }
+    if (!health?.pushConfigured) {
+      showToast(
+        'info',
+        'VAPID keys are not set on the server yet. Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY to send test Web Push notifications.'
+      );
+      return;
+    }
+    setTestingPush(true);
+    try {
+      const result = await sendTestPushApi(accessToken, pushSubsRef.current);
+      if (result.expiredEndpoints?.length) {
+        await cleanupExpiredPushEndpoints(user.uid, result.expiredEndpoints);
+      }
+      if (result.sentCount > 0) {
+        showToast('success', `Test push notification sent to ${result.sentCount} device(s).`);
+      } else if (result.status === 'no_subscription') {
+        showToast('info', 'No active push subscription found. Click Enable Notifications first.');
+      } else if (result.status === 'unconfigured') {
+        showToast('info', 'Server VAPID keys are not configured yet.');
+      } else {
+        showToast('error', result.error || 'Test push notification failed.');
+      }
+    } catch (err) {
+      if (err instanceof ApiAuthError) {
+        handleAuthExpiry(err.message);
+        return;
+      }
+      showToast('error', err instanceof Error ? err.message : 'Test push notification failed.');
+    } finally {
+      setTestingPush(false);
+    }
+  };
+
+  const handleTestSound = async (
+    preset: SoundPreset | CriticalSoundPreset,
+    isCritical: boolean
+  ) => {
+    const played = await playPresetSound(preset, isCritical);
+    if (!played) {
+      showToast('info', 'Audio could not play. Check your browser or device mute settings.');
+    }
+  };
+
+  const handleMarkAlertRead = async (alertId: string) => {
+    setAlerts((prev) => prev.map((a) => (a.alertId === alertId ? { ...a, read: true } : a)));
+    dismissBanner(alertId);
+    await markInAppAlertRead(alertId, true).catch(() => {});
+  };
+
+  const handleMarkAllAlertsRead = async () => {
+    if (!user) return;
+    const unreadIds = alerts.filter((a) => !a.read && a.userId).map((a) => a.alertId);
+    setAlerts((prev) => prev.map((a) => ({ ...a, read: true })));
+    setAlertBanners([]);
+    if (unreadIds.length > 0) {
+      await markAllInAppAlertsRead(user.uid, unreadIds).catch(() => {});
+    }
+    showToast('success', 'All notifications marked as read.');
+  };
+
+  const handleClearAllAlerts = async () => {
+    if (!user) return;
+    await clearAllInAppAlerts(user.uid);
+    setAlerts([]);
+    setAlertBanners([]);
+    showToast('success', 'Notification history cleared.');
+  };
+
   const handleDeleteAllData = async () => {
     if (!user) return;
     await deleteAllUserData(user.uid);
     setEmails([]);
     setNotifications([]);
+    setAlerts([]);
+    setAlertBanners([]);
+    setPushSubs([]);
+    setPushSubscribed(false);
     setGmailMeta(null);
     setSelectedEmail(null);
     const defaults = DEFAULT_USER_SETTINGS(user.uid);
@@ -877,7 +1356,7 @@ export default function App() {
     }
   };
 
-  const selectEmailFromDashboard = (email: EmailRecord) => {
+  const selectEmailFromDashboard = useCallback((email: EmailRecord) => {
     setSelectedEmail(email);
     setActiveView(
       email.classification === 'SPAM' || email.isSpam
@@ -886,7 +1365,52 @@ export default function App() {
         ? 'important'
         : 'inbox'
     );
-  };
+  }, []);
+
+  const handleOpenAlertEmail = useCallback(
+    (alert: InAppAlertRecord) => {
+      if (!alert.read) {
+        void handleMarkAlertRead(alert.alertId);
+      } else {
+        dismissBanner(alert.alertId);
+      }
+      const match = emails.find(
+        (e) => e.emailId === alert.emailId || e.gmailMessageId === alert.gmailMessageId
+      );
+      if (match) {
+        selectEmailFromDashboard(match);
+      } else {
+        setActiveView('inbox');
+        showToast('info', 'Email not found in the currently loaded inbox list. Sync Gmail to refresh.');
+      }
+    },
+    [dismissBanner, emails, selectEmailFromDashboard, showToast]
+  );
+
+  // Open email when launched from a push notification click (/?openEmail=... or SW message)
+  useEffect(() => {
+    if (!pendingOpenEmailId || isCheckingAuth || needsAuth || emails.length === 0) return;
+    const match = emails.find(
+      (e) => e.emailId === pendingOpenEmailId || e.gmailMessageId === pendingOpenEmailId
+    );
+    if (match) {
+      selectEmailFromDashboard(match);
+      const alertMatch = alerts.find(
+        (a) => a.emailId === match.emailId || a.gmailMessageId === match.gmailMessageId
+      );
+      if (alertMatch && !alertMatch.read) {
+        setAlerts((prev) =>
+          prev.map((a) => (a.alertId === alertMatch.alertId ? { ...a, read: true } : a))
+        );
+        void markInAppAlertRead(alertMatch.alertId, true).catch(() => {});
+      }
+    }
+    setPendingOpenEmailId(null);
+    if (window.location.search.includes('openEmail=')) {
+      const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  }, [pendingOpenEmailId, isCheckingAuth, needsAuth, emails, alerts, selectEmailFromDashboard]);
 
   if (isCheckingAuth) {
     return (
@@ -913,6 +1437,7 @@ export default function App() {
   }
 
   const activeSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
+  const unreadAlertCount = alerts.filter((a) => !a.read).length;
 
   return (
     <ErrorBoundary>
@@ -955,19 +1480,30 @@ export default function App() {
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeView === item.id;
+                const showBadge = item.id === 'notifications' && unreadAlertCount > 0;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => navigate(item.id)}
-                    className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                    className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                       active
                         ? 'bg-[#EDE9FE] text-[#5B21B6]'
                         : 'text-[#475569] hover:bg-[#F8F7FC] hover:text-[#0F172A]'
                     }`}
                   >
-                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#6D28D9]' : 'text-[#64748B]'}`} />
-                    {item.label}
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#6D28D9]' : 'text-[#64748B]'}`} />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {showBadge && (
+                      <span
+                        aria-label={`${unreadAlertCount} unread notifications`}
+                        className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[#DC2626] text-white text-[11px] font-bold leading-none shrink-0"
+                      >
+                        {unreadAlertCount > 99 ? '99+' : unreadAlertCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -975,6 +1511,7 @@ export default function App() {
           </div>
 
           <div className="p-4 border-t border-[#E4E1EE] space-y-3">
+            <PWAInstallButton compact />
             <div className="px-2 min-w-0">
               <p className="text-xs font-semibold text-[#0F172A] truncate">
                 {user.displayName || 'Google Account'}
@@ -1010,15 +1547,99 @@ export default function App() {
             >
               inBox2<span className="text-[#6D28D9]">Whatsapp</span>
             </span>
-            <button
-              type="button"
-              onClick={() => navigate('settings')}
-              aria-label="Open settings"
-              className="p-2 -mr-2 rounded-lg text-[#334155] hover:bg-[#F3F0FA]"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 -mr-2">
+              <button
+                type="button"
+                onClick={() => navigate('notifications')}
+                aria-label="Open notifications"
+                className="relative p-2 rounded-lg text-[#334155] hover:bg-[#F3F0FA]"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadAlertCount > 0 && (
+                  <span className="absolute top-1 right-1 inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-[#DC2626] text-white text-[10px] font-bold leading-none">
+                    {unreadAlertCount > 9 ? '9+' : unreadAlertCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('settings')}
+                aria-label="Open settings"
+                className="p-2 rounded-lg text-[#334155] hover:bg-[#F3F0FA]"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            </div>
           </header>
+
+          {/* Real-time clickable in-app notification banners */}
+          {alertBanners.length > 0 && (
+            <div
+              className="fixed top-4 right-4 z-50 w-[min(22rem,calc(100vw-2rem))] space-y-2.5"
+              aria-live="polite"
+            >
+              {alertBanners.map((banner) => {
+                const isCritical = banner.priority === 'CRITICAL';
+                const isImportant = banner.priority === 'IMPORTANT';
+                return (
+                  <div
+                    key={banner.alertId}
+                    className={`rounded-xl border bg-white shadow-xl p-3.5 transition-all ${
+                      isCritical
+                        ? 'border-[#FCA5A5] ring-1 ring-[#DC2626]/20'
+                        : isImportant
+                          ? 'border-[#DDD6FE]'
+                          : 'border-[#CBD5E1]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAlertEmail(banner)}
+                        className="flex-1 min-w-0 text-left space-y-1"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                              isCritical
+                                ? 'bg-[#FEF2F2] text-[#B91C1C]'
+                                : isImportant
+                                  ? 'bg-[#EDE9FE] text-[#5B21B6]'
+                                  : 'bg-[#F1F5F9] text-[#475569]'
+                            }`}
+                          >
+                            {banner.priority}
+                          </span>
+                          <span className="text-[11px] text-[#64748B] truncate">
+                            {formatAlertTime(banner.receivedAt)}
+                          </span>
+                        </div>
+                        <p className="text-xs font-semibold text-[#0F172A] truncate">
+                          {banner.sender}
+                        </p>
+                        <p className="text-xs font-medium text-[#334155] truncate">
+                          {banner.subject}
+                        </p>
+                        {banner.preview && (
+                          <p className="text-[11px] text-[#64748B] line-clamp-2 leading-relaxed">
+                            {banner.preview}
+                          </p>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => dismissBanner(banner.alertId)}
+                        aria-label="Dismiss alert banner"
+                        className="p-1 text-[#94A3B8] hover:text-[#0F172A] rounded shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {/* Toast feedback banner */}
           {toast && (
@@ -1089,12 +1710,17 @@ export default function App() {
 
             {activeView === 'notifications' && (
               <NotificationsView
+                alerts={alerts}
                 notifications={notifications}
                 retryingId={retryingId}
                 onRetry={handleRetryNotification}
                 onTestWhatsApp={handleTestWhatsApp}
                 testingWhatsApp={testingWhatsApp}
                 whatsappConnected={whatsappState?.status === 'connected'}
+                onOpenAlertEmail={handleOpenAlertEmail}
+                onMarkAlertRead={handleMarkAlertRead}
+                onMarkAllAlertsRead={handleMarkAllAlertsRead}
+                onClearAllAlerts={handleClearAllAlerts}
               />
             )}
 
@@ -1119,6 +1745,15 @@ export default function App() {
                 onRefreshWhatsApp={handleRefreshWhatsApp}
                 onDisconnectWhatsApp={handleDisconnectWhatsApp}
                 onTestWhatsApp={handleTestWhatsApp}
+                pushCapabilities={pushCaps}
+                pushConfigured={Boolean(health?.pushConfigured)}
+                pushBusy={pushBusy}
+                pushSubscribed={pushSubscribed}
+                testingPush={testingPush}
+                onEnablePush={handleEnablePush}
+                onDisablePush={handleDisablePush}
+                onTestPush={handleTestPush}
+                onTestSound={handleTestSound}
                 onDeleteAllData={handleDeleteAllData}
                 onLogout={handleLogout}
               />

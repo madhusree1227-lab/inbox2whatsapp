@@ -21,6 +21,12 @@ export type WhatsAppConnectionStatus =
 
 export type NotificationStatus = 'queued' | 'sending' | 'sent' | 'failed' | 'unknown';
 
+export type AlertPriority = 'CRITICAL' | 'IMPORTANT' | 'NORMAL';
+
+export type SoundPreset = 'chime' | 'bell' | 'pulse' | 'soft';
+
+export type CriticalSoundPreset = 'urgent' | 'double_chime' | 'bell' | 'alarm';
+
 export type AppView =
   | 'dashboard'
   | 'inbox'
@@ -130,6 +136,36 @@ export interface NotificationRecord {
   sentAt: string;
 }
 
+export interface InAppAlertRecord {
+  alertId: string;
+  userId: string;
+  emailId: string;
+  gmailMessageId: string;
+  sender: string;
+  senderEmail: string;
+  subject: string;
+  priority: AlertPriority;
+  preview: string;
+  receivedAt: string;
+  read: boolean;
+  pushStatus: 'sent' | 'skipped' | 'failed' | 'unconfigured' | 'no_subscription';
+  whatsappStatus?: NotificationStatus | 'skipped';
+  createdAt?: string;
+}
+
+export interface StoredPushSubscription {
+  subscriptionId: string;
+  userId: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  platform: string;
+  active: boolean;
+  updatedAt?: string;
+}
+
 export interface NotificationPreferences {
   criticalAlerts: boolean;
   importantAlerts: boolean;
@@ -140,6 +176,10 @@ export interface NotificationPreferences {
   quietHoursStart: string;
   quietHoursEnd: string;
   recipientPhone: string;
+  pushEnabled: boolean;
+  soundEnabled: boolean;
+  soundPreset: SoundPreset;
+  criticalSoundPreset: CriticalSoundPreset;
 }
 
 export interface SyncPreferences {
@@ -203,6 +243,7 @@ export interface HealthStatus {
   aiConfigured: boolean;
   whatsappMode: 'external_service' | 'embedded_local' | 'unconfigured';
   whatsappConfigured: boolean;
+  pushConfigured?: boolean;
   timestamp: string;
 }
 
@@ -218,6 +259,10 @@ export const DEFAULT_USER_SETTINGS = (userId: string): UserSettings => ({
     quietHoursStart: '22:00',
     quietHoursEnd: '07:00',
     recipientPhone: '',
+    pushEnabled: false,
+    soundEnabled: true,
+    soundPreset: 'chime',
+    criticalSoundPreset: 'urgent',
   },
   syncPreferences: {
     autoSyncEnabled: false,

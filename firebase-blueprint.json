@@ -155,6 +155,44 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "InAppAlert": {
+      "title": "In-App & Web Push Alert",
+      "description": "Deduplicated alert history for desktop/mobile Web Push and real-time in-app banners.",
+      "type": "object",
+      "properties": {
+        "alertId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "emailId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gmailMessageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sender": { "type": "string", "maxLength": 200 },
+        "senderEmail": { "type": "string", "maxLength": 254 },
+        "subject": { "type": "string", "maxLength": 500 },
+        "priority": { "type": "string", "enum": ["CRITICAL", "IMPORTANT", "NORMAL"] },
+        "preview": { "type": "string", "maxLength": 400 },
+        "receivedAt": { "type": "string", "maxLength": 64 },
+        "read": { "type": "boolean" },
+        "pushStatus": { "type": "string", "enum": ["sent", "skipped", "failed", "unconfigured", "no_subscription"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["alertId", "userId", "emailId", "gmailMessageId", "sender", "senderEmail", "subject", "priority", "preview", "receivedAt", "read", "pushStatus", "createdAt", "updatedAt"]
+    },
+    "PushSubscription": {
+      "title": "Web Push Subscription",
+      "description": "Per-device Web Push subscription endpoint and public encryption keys owned strictly by the user.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "endpoint": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "keys": { "type": "object" },
+        "platform": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["subscriptionId", "userId", "endpoint", "keys", "platform", "active", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -181,6 +219,14 @@
     "/user_settings/{userId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
       "description": "Per-user AI, notification, sync, and privacy settings."
+    },
+    "/in_app_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/InAppAlert" },
+      "description": "Owner-scoped alert history with read status and push delivery outcome, deduplicated by Gmail message ID."
+    },
+    "/push_subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Owner-scoped Web Push API subscriptions for background desktop and mobile alerts."
     }
   }
 }

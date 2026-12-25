@@ -18,7 +18,9 @@ import {
   type EmailClassification,
   type EmailRecord,
   type GmailConnectionMeta,
+  type InAppAlertRecord,
   type NotificationRecord,
+  type StoredPushSubscription,
   type UserSettings,
   type WhatsAppSessionMeta,
 } from '../types/app';
@@ -124,6 +126,16 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
         quietHoursStart: truncateText(settings.notificationPreferences.quietHoursStart || '22:00', 10),
         quietHoursEnd: truncateText(settings.notificationPreferences.quietHoursEnd || '07:00', 10),
         recipientPhone: truncateText(settings.notificationPreferences.recipientPhone || '', 32),
+        pushEnabled: Boolean(settings.notificationPreferences.pushEnabled),
+        soundEnabled: settings.notificationPreferences.soundEnabled !== false,
+        soundPreset: ['chime', 'bell', 'pulse', 'soft'].includes(settings.notificationPreferences.soundPreset)
+          ? settings.notificationPreferences.soundPreset
+          : 'chime',
+        criticalSoundPreset: ['urgent', 'double_chime', 'bell', 'alarm'].includes(
+          settings.notificationPreferences.criticalSoundPreset
+        )
+          ? settings.notificationPreferences.criticalSoundPreset
+          : 'urgent',
       },
       syncPreferences: {
         autoSyncEnabled: Boolean(settings.syncPreferences.autoSyncEnabled),
@@ -431,15 +443,170 @@ export async function saveNotificationRecord(record: NotificationRecord): Promis
   }
 }
 
+export async function loadInAppAlerts(userId: string, maxRows = 150): Promise<InAppAlertRecord[]> {
+  const uid = safeUserId(userId);
+  const path = 'in_app_alerts';
+  try {
+    const q = query(collection(db, path), where('userId', '==', uid), limit(maxRows));
+    const snap = await getDocs(q);
+    const list = snap.docs.map((d) => d.data() as InAppAlertRecord);
+    return list.sort((a, b) => new Date(b.receivedAt || 0).getTime() - new Date(a.receivedAt || 0).getTime());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function saveInAppAlert(record: InAppAlertRecord): Promise<void> {
+  const alertId = safeUserId(record.alertId);
+  const path = `in_app_alerts/${alertId}`;
+  const ref = doc(db, 'in_app_alerts', alertId);
+  let op: OperationType = OperationType.GET;
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      op = OperationType.CREATE;
+      await setDoc(ref, {
+        alertId,
+        userId: safeUserId(record.userId),
+        emailId: safeUserId(record.emailId),
+        gmailMessageId: truncateText(record.gmailMessageId, 128),
+        sender: truncateText(record.sender, 200),
+        senderEmail: truncateText(record.senderEmail, 254),
+        subject: truncateText(record.subject, 500),
+        priority: record.priority,
+        preview: truncateText(record.preview, 400),
+        receivedAt: truncateText(record.receivedAt, 64),
+        read: Boolean(record.read),
+        pushStatus: record.pushStatus,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      op = OperationType.UPDATE;
+      await updateDoc(ref, {
+        pushStatus: record.pushStatus,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, op, path);
+  }
+}
+
+export async function markInAppAlertRead(alertId: string, read = true): Promise<void> {
+  const safeId = safeUserId(alertId);
+  const path = `in_app_alerts/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'in_app_alerts', safeId), {
+      read: Boolean(read),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function markAllInAppAlertsRead(userId: string, alertIds: string[]): Promise<void> {
+  if (alertIds.length === 0) return;
+  const uid = safeUserId(userId);
+  try {
+    const batch = writeBatch(db);
+    for (const id of alertIds.slice(0, 200)) {
+      batch.update(doc(db, 'in_app_alerts', safeUserId(id)), {
+        read: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `in_app_alerts/${uid}`);
+  }
+}
+
+export async function clearAllInAppAlerts(userId: string): Promise<void> {
+  const uid = safeUserId(userId);
+  try {
+    const snap = await getDocs(query(collection(db, 'in_app_alerts'), where('userId', '==', uid), limit(200)));
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) batch.delete(d.ref);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `in_app_alerts/${uid}`);
+  }
+}
+
+export async function loadPushSubscriptions(userId: string): Promise<StoredPushSubscription[]> {
+  const uid = safeUserId(userId);
+  const path = 'push_subscriptions';
+  try {
+    const q = query(collection(db, path), where('userId', '==', uid), limit(20));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as StoredPushSubscription).filter((s) => s.active !== false);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function savePushSubscription(sub: StoredPushSubscription): Promise<void> {
+  const subscriptionId = safeUserId(sub.subscriptionId);
+  const path = `push_subscriptions/${subscriptionId}`;
+  const ref = doc(db, 'push_subscriptions', subscriptionId);
+  let op: OperationType = OperationType.GET;
+  try {
+    const snap = await getDoc(ref);
+    const payload = {
+      endpoint: truncateText(sub.endpoint, 2048),
+      keys: {
+        p256dh: truncateText(sub.keys.p256dh, 256),
+        auth: truncateText(sub.keys.auth, 128),
+      },
+      platform: truncateText(sub.platform || 'web', 64),
+      active: Boolean(sub.active),
+      updatedAt: serverTimestamp(),
+    };
+    if (!snap.exists()) {
+      op = OperationType.CREATE;
+      await setDoc(ref, {
+        subscriptionId,
+        userId: safeUserId(sub.userId),
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      op = OperationType.UPDATE;
+      await updateDoc(ref, payload);
+    }
+  } catch (err) {
+    handleFirestoreError(err, op, path);
+  }
+}
+
+export async function deletePushSubscription(subscriptionId: string): Promise<void> {
+  const safeId = safeUserId(subscriptionId);
+  const path = `push_subscriptions/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'push_subscriptions', safeId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
 export async function deleteAllUserData(userId: string): Promise<void> {
   const uid = safeUserId(userId);
   try {
-    const emailSnap = await getDocs(query(collection(db, 'emails'), where('userId', '==', uid), limit(200)));
-    const notifSnap = await getDocs(query(collection(db, 'notifications'), where('userId', '==', uid), limit(200)));
+    const [emailSnap, notifSnap, alertSnap, subSnap] = await Promise.all([
+      getDocs(query(collection(db, 'emails'), where('userId', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'notifications'), where('userId', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'in_app_alerts'), where('userId', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'push_subscriptions'), where('userId', '==', uid), limit(50))),
+    ]);
 
     const batch = writeBatch(db);
     for (const d of emailSnap.docs) batch.delete(d.ref);
     for (const d of notifSnap.docs) batch.delete(d.ref);
+    for (const d of alertSnap.docs) batch.delete(d.ref);
+    for (const d of subSnap.docs) batch.delete(d.ref);
     await batch.commit();
 
     await Promise.allSettled([
