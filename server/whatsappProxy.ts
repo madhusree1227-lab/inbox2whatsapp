@@ -571,7 +571,7 @@ export async function sendWhatsAppMessage(
     }>('/internal/whatsapp/send', {
       method: 'POST',
       userId,
-      timeoutMs: 68000,
+      timeoutMs: 82000,
       body: {
         userId,
         recipientPhone: input.recipientPhone || '',

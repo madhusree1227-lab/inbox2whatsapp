@@ -126,6 +126,7 @@ function start(userId, attempts = 0) {
     lastActiveAt: null,
     sendInFlight: false,
     sendInFlightStartedAt: null,
+    consecutiveStateTimeouts: 0,
   };
   sessions.set(userId, session);
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
@@ -334,10 +335,11 @@ app.post('/internal/whatsapp/disconnect', async (req, res) => {
 });
 
 // Timeout hierarchy (must remain coordinated with server/whatsappProxy.ts and src/lib/apiClient.ts):
-// Worker state (5s) + lookup (12s) + send (45s) = 62s <= Proxy (68s) < Client (75s) < Puppeteer protocolTimeout (120s).
-const STATE_CHECK_TIMEOUT_MS = 5000;
-const NUMBER_LOOKUP_TIMEOUT_MS = 12000;
+// Worker state (15s) + lookup (15s) + send (45s) = 75s <= Proxy (82s) < Client (90s) < Puppeteer protocolTimeout (120s).
+const STATE_CHECK_TIMEOUT_MS = 15000;
+const NUMBER_LOOKUP_TIMEOUT_MS = 15000;
 const SEND_MESSAGE_TIMEOUT_MS = 45000;
+const MAX_CONSECUTIVE_STATE_TIMEOUTS = 3;
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -418,7 +420,10 @@ app.post('/internal/whatsapp/send', async (req, res) => {
     const stateStartedAt = Date.now();
     log(req.userId, 'state_check_started');
     try {
-      const waState = await withTimeout(session.client.getState(), STATE_CHECK_TIMEOUT_MS, 'WhatsApp state check');
+      const rawStatePromise = session.client.getState();
+      rawStatePromise.catch(() => {});
+      const waState = await withTimeout(rawStatePromise, STATE_CHECK_TIMEOUT_MS, 'WhatsApp state check');
+      session.consecutiveStateTimeouts = 0;
       log(req.userId, `state_check_completed state=${waState || 'unknown'} elapsedMs=${Date.now() - stateStartedAt}`);
       if (waState && waState !== 'CONNECTED') {
         return reject(409, `WhatsApp Web session is not ready (state: ${waState}). Wait a moment or reconnect.`, {
@@ -426,11 +431,31 @@ app.post('/internal/whatsapp/send', async (req, res) => {
         });
       }
     } catch (err) {
-      log(req.userId, `state_check_failed elapsedMs=${Date.now() - stateStartedAt}: ${err.message}`);
+      const isTimeout = err?.code === 'ETIMEDOUT' || /timed out/i.test(err?.message || '');
+      const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+      log(req.userId, `state_check_failed elapsedMs=${Date.now() - stateStartedAt} rssMb=${rssMb}: ${err.message}`);
       if (isBrowserDisconnectedError(err)) {
         end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
+        return reject(409, 'WhatsApp Web browser disconnected. Please reconnect and try again.', { status: 'failed' });
       }
-      return reject(503, 'WhatsApp Web browser is unresponsive. Please wait a moment or reconnect.', {
+      if (isTimeout) {
+        session.consecutiveStateTimeouts = (session.consecutiveStateTimeouts || 0) + 1;
+        if (session.consecutiveStateTimeouts >= MAX_CONSECUTIVE_STATE_TIMEOUTS) {
+          log(req.userId, `state_check_restarting_session consecutiveTimeouts=${session.consecutiveStateTimeouts}`);
+          end(session, 'disconnected', 'WhatsApp Web tab stopped responding. Restarting session automatically...');
+          return reject(
+            503,
+            'WhatsApp Web browser stopped responding after 3 attempts and is restarting automatically. Message was not sent — wait a moment and try again.',
+            { status: 'failed', timedOut: true }
+          );
+        }
+        return reject(
+          503,
+          `WhatsApp Web did not respond to state check within ${Math.round(STATE_CHECK_TIMEOUT_MS / 1000)}s (browser may still be syncing or low on CPU/RAM). Message was not sent.`,
+          { status: 'failed', timedOut: true }
+        );
+      }
+      return reject(503, `WhatsApp Web state check failed: ${err.message}. Message was not sent.`, {
         status: 'failed',
       });
     }
@@ -441,8 +466,10 @@ app.post('/internal/whatsapp/send', async (req, res) => {
     try {
       // No recipient means "send to myself" (avoids getNumberId CDP lookup).
       if (phone) {
+        const rawLookupPromise = session.client.getNumberId(phone);
+        rawLookupPromise.catch(() => {});
         const numberId = await withTimeout(
-          session.client.getNumberId(phone),
+          rawLookupPromise,
           NUMBER_LOOKUP_TIMEOUT_MS,
           'Recipient number lookup'
         );

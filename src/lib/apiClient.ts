@@ -115,7 +115,7 @@ async function postWhatsAppSend(
   error?: string;
 }> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 75000);
+  const timer = window.setTimeout(() => controller.abort(), 90000);
   try {
     const res = await fetch(url, {
       method: 'POST',
