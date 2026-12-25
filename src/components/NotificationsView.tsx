@@ -9,6 +9,7 @@ interface NotificationsViewProps {
   onRetry: (notif: NotificationRecord) => void;
   onTestWhatsApp: () => void;
   testingWhatsApp: boolean;
+  whatsappConnected: boolean;
 }
 
 function statusLabelColor(status: NotificationStatus): string {
@@ -32,6 +33,7 @@ export function NotificationsView({
   onRetry,
   onTestWhatsApp,
   testingWhatsApp,
+  whatsappConnected,
 }: NotificationsViewProps) {
   const [search, setSearch] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<'ALL' | 'CRITICAL' | 'IMPORTANT'>('ALL');
@@ -70,8 +72,9 @@ export function NotificationsView({
         <button
           type="button"
           onClick={onTestWhatsApp}
-          disabled={testingWhatsApp}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+          disabled={testingWhatsApp || !whatsappConnected}
+          title={!whatsappConnected ? 'Connect WhatsApp in Settings first' : undefined}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-50"
         >
           <Send className="w-4 h-4" />
           {testingWhatsApp ? 'Sending...' : 'Send Test Alert'}

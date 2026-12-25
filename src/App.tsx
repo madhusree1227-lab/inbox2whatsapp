@@ -770,6 +770,17 @@ export default function App() {
 
   const handleTestWhatsApp = async () => {
     if (!accessToken) return;
+    if (whatsappState?.status !== 'connected') {
+      const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
+      if (live) setWhatsAppState(live);
+      if (live?.status !== 'connected') {
+        showToast(
+          'info',
+          live?.message || 'WhatsApp is not connected yet. Open Settings to connect or wait for restart.'
+        );
+        return;
+      }
+    }
     setTestingWhatsApp(true);
     setLastTestResult(null);
     try {
@@ -1059,6 +1070,7 @@ export default function App() {
                 onRetry={handleRetryNotification}
                 onTestWhatsApp={handleTestWhatsApp}
                 testingWhatsApp={testingWhatsApp}
+                whatsappConnected={whatsappState?.status === 'connected'}
               />
             )}
 

@@ -135,8 +135,9 @@ export function DashboardView({
           <button
             type="button"
             onClick={onTestWhatsApp}
-            disabled={testingWhatsApp}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white border border-[#E4E1EE] text-[#0F172A] text-sm font-medium hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-60"
+            disabled={testingWhatsApp || whatsappState?.status !== 'connected'}
+            title={whatsappState?.status !== 'connected' ? 'Connect WhatsApp in Settings first' : undefined}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white border border-[#E4E1EE] text-[#0F172A] text-sm font-medium hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-50"
           >
             <Send className="w-4 h-4 text-[#6D28D9]" />
             {testingWhatsApp ? 'Sending...' : 'Test WhatsApp Alert'}
