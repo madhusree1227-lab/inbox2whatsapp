@@ -208,6 +208,23 @@ export default function App() {
     setActiveView('dashboard');
   }, []);
 
+  // Fetch fresh WhatsApp status (and QR if waiting)
+  const loadLiveWhatsAppWithQr = useCallback(async (token: string) => {
+    const next = await fetchWhatsAppStatus(token);
+    if (next.status === 'qr_ready' && !next.qrCodeDataUrl) {
+      const qrResp = await fetchWhatsAppQr(token).catch(() => null);
+      if (qrResp?.qrCodeDataUrl) {
+        return {
+          ...next,
+          qrCodeDataUrl: qrResp.qrCodeDataUrl,
+          qrExpiresAt: qrResp.qrExpiresAt || next.qrExpiresAt,
+          message: qrResp.message || next.message,
+        };
+      }
+    }
+    return next;
+  }, []);
+
   const dispatchEmailNotification = useCallback(
     async (
       email: EmailRecord,
@@ -231,6 +248,17 @@ export default function App() {
           activeSettings.aiPreferences.importanceThreshold
         );
         if (!check.eligible || !check.priority) return;
+        if (whatsappState?.status !== 'connected') return;
+      } else {
+        const live = await loadLiveWhatsAppWithQr(token).catch(() => null);
+        if (live) setWhatsAppState(live);
+        if (live?.status !== 'connected') {
+          showToast(
+            'info',
+            live?.message || 'WhatsApp is not connected yet. Wait for it to reconnect before sending.'
+          );
+          return;
+        }
       }
 
       const notificationId = buildNotificationId(currentUser.uid, email.gmailMessageId);
@@ -289,7 +317,7 @@ export default function App() {
         }
       }
     },
-    [notifications, showToast]
+    [loadLiveWhatsAppWithQr, notifications, showToast, whatsappState?.status]
   );
 
   const handleSyncNow = useCallback(async () => {
@@ -508,22 +536,6 @@ export default function App() {
   }, [settings?.syncPreferences.autoSyncEnabled, settings?.syncPreferences.intervalMinutes, accessToken, user, handleSyncNow]);
 
   // Fetch fresh WhatsApp status (and QR if waiting) whenever Settings opens
-  const loadLiveWhatsAppWithQr = useCallback(async (token: string) => {
-    const next = await fetchWhatsAppStatus(token);
-    if (next.status === 'qr_ready' && !next.qrCodeDataUrl) {
-      const qrResp = await fetchWhatsAppQr(token).catch(() => null);
-      if (qrResp?.qrCodeDataUrl) {
-        return {
-          ...next,
-          qrCodeDataUrl: qrResp.qrCodeDataUrl,
-          qrExpiresAt: qrResp.qrExpiresAt || next.qrExpiresAt,
-          message: qrResp.message || next.message,
-        };
-      }
-    }
-    return next;
-  }, []);
-
   useEffect(() => {
     if (!accessToken || activeView !== 'settings') return;
     let cancelled = false;
@@ -662,6 +674,15 @@ export default function App() {
     if (!accessToken) return;
     setRetryingId(notif.notificationId);
     try {
+      const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
+      if (live) setWhatsAppState(live);
+      if (live?.status !== 'connected') {
+        showToast(
+          'info',
+          live?.message || 'WhatsApp is not connected yet. Wait for it to reconnect before retrying.'
+        );
+        return;
+      }
       const result = await sendWhatsAppMessageApi(accessToken, {
         recipientPhone: notif.whatsappRecipient,
         message: notif.messageContent,
@@ -679,6 +700,11 @@ export default function App() {
         prev.map((n) => (n.notificationId === notif.notificationId ? updated : n))
       );
       showToast(result.confirmed ? 'success' : 'error', result.confirmed ? 'Retry confirmed sent.' : result.error || 'Retry failed.');
+      if (!result.confirmed && /restarting|not connected|disconnected/i.test(result.error || '')) {
+        loadLiveWhatsAppWithQr(accessToken)
+          .then(setWhatsAppState)
+          .catch(() => {});
+      }
     } catch (err) {
       if (err instanceof ApiAuthError) {
         handleAuthExpiry(err.message);
@@ -770,16 +796,14 @@ export default function App() {
 
   const handleTestWhatsApp = async () => {
     if (!accessToken) return;
-    if (whatsappState?.status !== 'connected') {
-      const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
-      if (live) setWhatsAppState(live);
-      if (live?.status !== 'connected') {
-        showToast(
-          'info',
-          live?.message || 'WhatsApp is not connected yet. Open Settings to connect or wait for restart.'
-        );
-        return;
-      }
+    const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
+    if (live) setWhatsAppState(live);
+    if (live?.status !== 'connected') {
+      showToast(
+        'info',
+        live?.message || 'WhatsApp is not connected yet. Open Settings to connect or wait for restart.'
+      );
+      return;
     }
     setTestingWhatsApp(true);
     setLastTestResult(null);

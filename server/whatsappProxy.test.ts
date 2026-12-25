@@ -232,8 +232,8 @@ test('proxy rejects HTML 200 and empty 200 responses and checks /health returns 
   }
 });
 
-test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup vs busy vs unknown send timeout', async () => {
-  let mode: 'sent' | 'unknown_timeout' | 'failed_lookup' | 'busy_409' = 'sent';
+test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup vs busy vs restarting vs unknown send timeout', async () => {
+  let mode: 'sent' | 'unknown_timeout' | 'failed_lookup' | 'busy_409' | 'restarting_409' = 'sent';
   const server = http.createServer((_req, res) => {
     if (mode === 'sent') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -267,6 +267,17 @@ test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup v
           confirmed: false,
           status: 'failed',
           error: 'Another WhatsApp send is still finishing in the browser. Wait a moment before retrying.',
+        })
+      );
+      return;
+    }
+    if (mode === 'restarting_409') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          confirmed: false,
+          status: 'failed',
+          error: 'WhatsApp Web session is restarting. Message was not sent — wait a moment and try again.',
         })
       );
       return;
@@ -314,6 +325,12 @@ test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup v
     assert.equal(busy.confirmed, false);
     assert.equal(busy.status, 'failed');
     assert.match(busy.error || '', /still finishing/i);
+
+    mode = 'restarting_409';
+    const restarting = await sendWhatsAppMessage('user_1', { message: 'Hi' });
+    assert.equal(restarting.confirmed, false);
+    assert.equal(restarting.status, 'failed');
+    assert.match(restarting.error || '', /restarting/i);
   } finally {
     if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
     else process.env.WHATSAPP_SERVICE_URL = prevUrl;

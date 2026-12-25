@@ -22,7 +22,8 @@ if (SECRET.length < 32) {
 }
 
 const PORT = Number(process.env.PORT || 8080);
-const MAX_SESSIONS = Number(process.env.MAX_SESSIONS || 5);
+const rawMaxSessions = Number(process.env.MAX_SESSIONS || 1);
+const MAX_SESSIONS = Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1 ? Math.floor(rawMaxSessions) : 1;
 const SESSION_DIR = path.resolve(
   process.env.SESSION_DIR ||
     process.env.WHATSAPP_SESSION_DIR ||
@@ -32,7 +33,8 @@ const SESSION_DIR = path.resolve(
 );
 const QR_TTL_MS = 60 * 1000;
 const QR_MAX_RETRIES = 6; // an unscanned browser is closed after a few minutes
-const MAX_RECONNECTS = 5;
+const rawMaxReconnects = Number(process.env.MAX_RECONNECTS || 5);
+const MAX_RECONNECTS = Number.isFinite(rawMaxReconnects) && rawMaxReconnects >= 1 ? Math.min(Math.floor(rawMaxReconnects), 5) : 5;
 const BASE_RECONNECT_DELAY_MS = 15 * 1000;
 const MAX_RECONNECT_DELAY_MS = 5 * 60 * 1000;
 const STABILITY_WINDOW_MS = 60 * 1000;
@@ -42,6 +44,9 @@ const USER_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const rawProtocolTimeout = Number(process.env.PUPPETEER_PROTOCOL_TIMEOUT_MS || 120000);
 const PUPPETEER_PROTOCOL_TIMEOUT_MS =
   Number.isFinite(rawProtocolTimeout) && rawProtocolTimeout >= 30000 ? Math.floor(rawProtocolTimeout) : 120000;
+const rawChromeOldSpace = Number(process.env.CHROME_MAX_OLD_SPACE_MB || 448);
+const CHROME_MAX_OLD_SPACE_MB =
+  Number.isFinite(rawChromeOldSpace) && rawChromeOldSpace >= 256 ? Math.floor(rawChromeOldSpace) : 448;
 const CACHE_DIR = process.env.XDG_CACHE_HOME || '/tmp/.cache';
 const CONFIG_DIR = process.env.XDG_CONFIG_HOME || '/tmp/.config';
 for (const dir of [CACHE_DIR, CONFIG_DIR]) {
@@ -131,11 +136,19 @@ function readCgroupMemory() {
       const [key, val] = line.trim().split(/\s+/);
       if (key && val !== undefined) events[key] = Number(val);
     }
+    const statRaw = readTextFileSafe('/sys/fs/cgroup/memory.stat') || '';
+    const stats = {};
+    for (const line of statRaw.split('\n')) {
+      const [key, val] = line.trim().split(/\s+/);
+      if (key && val !== undefined) stats[key] = Number(val);
+    }
     return {
       version: 'v2',
       currentMb: Math.round(Number(v2Current) / 1024 / 1024),
       maxMb: parseByteLimit(readTextFileSafe('/sys/fs/cgroup/memory.max')),
       highMb: parseByteLimit(readTextFileSafe('/sys/fs/cgroup/memory.high')),
+      anonMb: Number.isFinite(stats.anon) ? Math.round(stats.anon / 1024 / 1024) : null,
+      fileMb: Number.isFinite(stats.file) ? Math.round(stats.file / 1024 / 1024) : null,
       oom: Number.isFinite(events.oom) ? events.oom : null,
       oomKill: Number.isFinite(events.oom_kill) ? events.oom_kill : null,
       highEvents: Number.isFinite(events.high) ? events.high : null,
@@ -151,6 +164,8 @@ function readCgroupMemory() {
       currentMb: Math.round(Number(v1Usage) / 1024 / 1024),
       maxMb: parseByteLimit(readTextFileSafe('/sys/fs/cgroup/memory/memory.limit_in_bytes')),
       highMb: null,
+      anonMb: null,
+      fileMb: null,
       oom: null,
       oomKill: match ? Number(match[1]) : null,
       highEvents: null,
@@ -164,6 +179,8 @@ function readChromiumProcessSummary() {
     const entries = fs.readdirSync('/proc');
     let count = 0;
     let totalRssKb = 0;
+    let totalPssKb = 0;
+    let hasPss = false;
     let maxRssKb = 0;
     let totalSwapKb = 0;
     for (const entry of entries) {
@@ -177,6 +194,13 @@ function readChromiumProcessSummary() {
       const swapMatch = status.match(/^VmSwap:\s*(\d+)\s*kB$/m);
       const rssKb = rssMatch ? Number(rssMatch[1]) : 0;
       const swapKb = swapMatch ? Number(swapMatch[1]) : 0;
+      // smaps_rollup Pss avoids double-counting shared library/binary pages across Chrome children.
+      const smaps = readTextFileSafe(`/proc/${entry}/smaps_rollup`);
+      const pssMatch = smaps ? smaps.match(/^Pss:\s*(\d+)\s*kB$/m) : null;
+      if (pssMatch) {
+        hasPss = true;
+        totalPssKb += Number(pssMatch[1]);
+      }
       count += 1;
       totalRssKb += rssKb;
       totalSwapKb += swapKb;
@@ -185,11 +209,53 @@ function readChromiumProcessSummary() {
     return {
       count,
       totalRssMb: Math.round(totalRssKb / 1024),
+      totalPssMb: hasPss ? Math.round(totalPssKb / 1024) : null,
       maxRssMb: Math.round(maxRssKb / 1024),
       totalSwapMb: Math.round(totalSwapKb / 1024),
     };
   } catch {
     return null;
+  }
+}
+
+function collectDescendantPids(rootPid) {
+  if (!Number.isInteger(rootPid) || rootPid <= 1) return [];
+  const childrenByParent = new Map();
+  try {
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      const status = readTextFileSafe(`/proc/${entry}/status`);
+      if (!status) continue;
+      const ppidMatch = status.match(/^PPid:\s*(\d+)$/m);
+      if (!ppidMatch) continue;
+      const ppid = Number(ppidMatch[1]);
+      if (!childrenByParent.has(ppid)) childrenByParent.set(ppid, []);
+      childrenByParent.get(ppid).push(pid);
+    }
+  } catch {
+    return [];
+  }
+  const descendants = [];
+  const stack = [...(childrenByParent.get(rootPid) || [])];
+  const seen = new Set([rootPid]);
+  while (stack.length > 0) {
+    const pid = stack.pop();
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    descendants.push(pid);
+    const kids = childrenByParent.get(pid);
+    if (kids) stack.push(...kids);
+  }
+  return descendants;
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -238,11 +304,15 @@ function getRuntimeDiag() {
     `elLagP99Ms=${node.elLagP99Ms}`,
   ];
   if (chrome) {
-    parts.push(`chromeProcs=${chrome.count}`, `chromeRssMb=${chrome.totalRssMb}`, `chromeMaxMb=${chrome.maxRssMb}`);
+    parts.push(`chromeProcs=${chrome.count}`, `chromeRssMb=${chrome.totalRssMb}`);
+    if (chrome.totalPssMb !== null) parts.push(`chromePssMb=${chrome.totalPssMb}`);
+    parts.push(`chromeMaxMb=${chrome.maxRssMb}`);
     if (chrome.totalSwapMb > 0) parts.push(`chromeSwapMb=${chrome.totalSwapMb}`);
   }
   if (cg) {
     parts.push(`cg=${cg.version}`, `cgUsedMb=${cg.currentMb}`, `cgMaxMb=${cg.maxMb}`);
+    if (cg.anonMb !== null) parts.push(`cgAnonMb=${cg.anonMb}`);
+    if (cg.fileMb !== null) parts.push(`cgFileMb=${cg.fileMb}`);
     if (cg.oomKill !== null) parts.push(`oomKill=${cg.oomKill}`);
     if (cg.oom !== null) parts.push(`oom=${cg.oom}`);
   }
@@ -301,8 +371,9 @@ async function destroyClient(client, initialized, userId, session = null) {
   const browser = client.pupBrowser;
   const proc = browser?.process?.() || null;
   const pid = proc?.pid ?? 'unknown';
+  const childPids = typeof proc?.pid === 'number' ? collectDescendantPids(proc.pid) : [];
   let forcedKill = false;
-  log(userId, `destroy_started pid=${pid}`);
+  log(userId, `destroy_started pid=${pid} childProcs=${childPids.length}`);
 
   // Bound client.destroy() because browser.close() hangs on a frozen Chromium renderer.
   await Promise.race([
@@ -328,6 +399,18 @@ async function destroyClient(client, initialized, userId, session = null) {
     }
   }
 
+  // Reap any surviving descendant Chromium processes so orphaned renderers cannot consume container RAM.
+  let survivingChildrenKilled = 0;
+  for (const childPid of childPids) {
+    if (!isPidAlive(childPid)) continue;
+    survivingChildrenKilled += 1;
+    try {
+      process.kill(childPid, 'SIGKILL');
+    } catch {
+      // Already exited
+    }
+  }
+
   // Ensure authStrategy releases any file handles even if browser.close() timed out.
   await Promise.race([
     client.authStrategy?.destroy?.().catch?.(() => {}),
@@ -335,7 +418,7 @@ async function destroyClient(client, initialized, userId, session = null) {
   ]);
   log(
     userId,
-    `destroy_completed pid=${pid} forcedKill=${forcedKill} elapsedMs=${Date.now() - destroyStartedAt} ${getRuntimeDiag()}`
+    `destroy_completed pid=${pid} forcedKill=${forcedKill} childrenKilled=${survivingChildrenKilled} elapsedMs=${Date.now() - destroyStartedAt} ${getRuntimeDiag()}`
   );
 }
 
@@ -459,18 +542,83 @@ function attachProcessDiagnostics(session, client) {
   }
   proc.once('exit', (code, signal) => {
     const expected = Boolean(session.teardownExpected);
+    const cg = readCgroupMemory();
+    const oomDelta =
+      cg?.oomKill !== null && session.launchOomKill !== null ? cg.oomKill - session.launchOomKill : null;
     log(
       session.userId,
-      `browser_process_exit pid=${proc.pid} code=${code} signal=${signal || 'none'} expectedTeardown=${expected} ${getRuntimeDiag()}`
+      `browser_process_exit pid=${proc.pid} code=${code} signal=${signal || 'none'} expectedTeardown=${expected}${oomDelta !== null && oomDelta > 0 ? ` oomKillDelta=${oomDelta}` : ''} ${getRuntimeDiag()}`
     );
-    if (!expected || (code !== 0 && code !== null) || signal) {
+    if (!expected || (code !== 0 && code !== null) || signal || (oomDelta !== null && oomDelta > 0)) {
       dumpStderrTail(session, `exit_code_${code ?? 'null'}_sig_${signal || 'none'}`);
     }
   });
+  log(session.userId, `browser_launched_diag pid=${proc.pid} ${getRuntimeDiag()}`);
+}
+
+function buildChromiumArgs(isLowMemContainer) {
+  const args = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--no-zygote',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-gpu-sandbox',
+    '--disable-gpu-compositing',
+    '--disable-software-rasterizer',
+    '--disable-accelerated-2d-canvas',
+    '--disable-3d-apis',
+    '--disable-webgl',
+    '--disable-breakpad',
+    '--disable-crash-reporter',
+    '--disable-component-update',
+    '--disable-component-extensions-with-background-pages',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-translate',
+    '--disable-domain-reliability',
+    '--disable-client-side-phishing-detection',
+    '--safebrowsing-disable-auto-update',
+    '--disable-hang-monitor',
+    '--disable-notifications',
+    '--disable-popup-blocking',
+    '--disable-prompt-on-repost',
+    '--disable-session-crashed-bubble',
+    '--disable-infobars',
+    '--disable-ipc-flooding-protection',
+    '--hide-scrollbars',
+    '--mute-audio',
+    '--metrics-recording-only',
+    '--no-default-browser-check',
+    '--no-pings',
+    '--no-first-run',
+    '--force-color-profile=srgb',
+    '--force-prefers-reduced-motion',
+    '--blink-settings=imagesEnabled=false',
+    '--disk-cache-size=16777216',
+    '--media-cache-size=1048576',
+    '--renderer-process-limit=1',
+    '--disable-features=AudioServiceOutOfProcess,IsolateOrigins,site-per-process,Translate,BackForwardCache,AcceptCHFrame,AvoidUnnecessaryBeforeUnloadCheckSync,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,CalculateNativeWinOcclusion',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-extensions',
+    '--disable-default-apps',
+  ];
+  if (isLowMemContainer) {
+    // Prompt V8 to garbage-collect earlier before hitting the container cgroup ceiling.
+    args.push(`--js-flags=--max-old-space-size=${CHROME_MAX_OLD_SPACE_MB} --optimize-for-size`);
+  }
+  return args;
 }
 
 function start(userId, attempts = 0) {
+  const launchCg = readCgroupMemory();
+  const isLowMemContainer = Boolean(
+    launchCg && typeof launchCg.maxMb === 'number' && launchCg.maxMb <= 1200
+  );
   const existingProcs = readChromiumProcessSummary();
+  const launchStartedAt = Date.now();
   const session = {
     userId,
     attempts,
@@ -478,6 +626,7 @@ function start(userId, attempts = 0) {
     stable: false,
     teardownExpected: false,
     processDiagAttached: false,
+    launchOomKill: launchCg?.oomKill ?? null,
     restarting: false,
     restartingSince: null,
     closingPromise: null,
@@ -501,7 +650,7 @@ function start(userId, attempts = 0) {
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
   log(
     userId,
-    `launch_started attempt=${attempts}/${MAX_RECONNECTS} existingChromeProcs=${existingProcs?.count ?? 'unknown'} ${getRuntimeDiag()}`
+    `launch_started attempt=${attempts}/${MAX_RECONNECTS} lowMemMode=${isLowMemContainer} chromeOldSpaceMb=${isLowMemContainer ? CHROME_MAX_OLD_SPACE_MB : 'default'} existingChromeProcs=${existingProcs?.count ?? 'unknown'} ${getRuntimeDiag()}`
   );
 
   // Chromium lock files left on the volume by a killed container block startup.
@@ -515,6 +664,7 @@ function start(userId, attempts = 0) {
     puppeteer: {
       headless: true,
       dumpio: false,
+      defaultViewport: { width: 800, height: 600, deviceScaleFactor: 1 },
       executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
       protocolTimeout: PUPPETEER_PROTOCOL_TIMEOUT_MS,
       env: {
@@ -522,29 +672,7 @@ function start(userId, attempts = 0) {
         XDG_CACHE_HOME: CACHE_DIR,
         XDG_CONFIG_HOME: CONFIG_DIR,
       },
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--no-zygote',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-gpu-sandbox',
-        '--disable-software-rasterizer',
-        '--disable-accelerated-2d-canvas',
-        '--disable-breakpad',
-        '--disable-crash-reporter',
-        '--disable-component-update',
-        '--mute-audio',
-        '--metrics-recording-only',
-        '--renderer-process-limit=1',
-        '--disable-features=AudioServiceOutOfProcess,IsolateOrigins,site-per-process,Translate,BackForwardCache',
-        '--no-first-run',
-        '--disable-background-timer-throttling',
-        '--disable-backgrounding-occluded-windows',
-        '--disable-renderer-backgrounding',
-        '--disable-extensions',
-        '--disable-default-apps',
-      ],
+      args: buildChromiumArgs(isLowMemContainer),
       handleSIGINT: false,
       handleSIGTERM: false,
       handleSIGHUP: false,
@@ -653,20 +781,40 @@ function start(userId, attempts = 0) {
   session.initialized = client.initialize().then(
     () => {
       attachProcessDiagnostics(session, client);
+      log(userId, `post_init_diag elapsedMs=${Date.now() - launchStartedAt} ${getRuntimeDiag()}`);
       client.pupBrowser?.once('disconnected', () => {
         const expected = Boolean(session.teardownExpected);
-        log(userId, `browser_disconnected expectedTeardown=${expected} ${getRuntimeDiag()}`);
+        const cg = readCgroupMemory();
+        const oomDelta =
+          cg?.oomKill !== null && session.launchOomKill !== null ? cg.oomKill - session.launchOomKill : null;
+        log(
+          userId,
+          `browser_disconnected expectedTeardown=${expected}${oomDelta !== null && oomDelta > 0 ? ` oomKillDelta=${oomDelta}` : ''} ${getRuntimeDiag()}`
+        );
         if (!expected) {
           dumpStderrTail(session, 'browser_disconnected');
-          failed(new Error('Browser process exited'));
+          failed(new Error(oomDelta && oomDelta > 0 ? `Browser killed by container OOM (delta=${oomDelta})` : 'Browser process exited'));
         }
       });
       client.pupPage?.once('error', (pageErr) => {
         const msg = sanitizeDiagText(pageErr?.message || pageErr);
-        session.lastCrashReason = `page_crash: ${msg}`;
-        log(userId, `page_crash ${getRuntimeDiag()}: ${msg}`);
-        dumpStderrTail(session, 'page_crash');
-        failed(new Error(`Browser tab crashed: ${msg}`));
+        const cg = readCgroupMemory();
+        const oomDelta =
+          cg?.oomKill !== null && session.launchOomKill !== null ? cg.oomKill - session.launchOomKill : null;
+        const oomTag = oomDelta !== null && oomDelta > 0 ? ` oomKillDelta=${oomDelta}` : '';
+        session.lastCrashReason =
+          oomDelta && oomDelta > 0
+            ? `oom_kill (delta=${oomDelta}): ${msg}`
+            : `page_crash: ${msg}`;
+        log(userId, `page_crash${oomTag} ${getRuntimeDiag()}: ${msg}`);
+        dumpStderrTail(session, oomDelta && oomDelta > 0 ? 'page_crash_oom_kill' : 'page_crash');
+        failed(
+          new Error(
+            oomDelta && oomDelta > 0
+              ? `Browser tab killed by container OOM limit (cg=${cg.currentMb}/${cg.maxMb} MB)`
+              : `Browser tab crashed: ${msg}`
+          )
+        );
       });
       client.pupPage?.once('close', () => {
         if (!session.closed) {
@@ -804,10 +952,18 @@ app.post('/internal/whatsapp/connect', async (req, res) => {
     const existing = sessions.get(req.userId);
     if (existing?.client && !existing.closed) return existing;
     if (existing) await close(existing);
-    return runningCount() < MAX_SESSIONS ? start(req.userId) : null;
+    if (runningCount() >= MAX_SESSIONS) return null;
+    // Prevent launching a second browser while another session is in its restart backoff.
+    const otherActive = [...sessions.values()].find(
+      (s) => s.userId !== req.userId && (s.client || s.restarting || s.closingPromise)
+    );
+    if (otherActive && MAX_SESSIONS <= 1) return null;
+    return start(req.userId);
   });
   if (!session) {
-    return res.status(429).json({ error: 'The WhatsApp service is at capacity. Try again later.' });
+    return res.status(429).json({
+      error: `The WhatsApp service is limited to ${MAX_SESSIONS} active session(s) to stay within container memory. Try again later.`,
+    });
   }
   res.json(view(session));
 });
@@ -1110,8 +1266,11 @@ const server = app.listen(PORT, '0.0.0.0', (err) => {
   const tmpStats = readFsStats('/tmp');
   const sessionStats = readFsStats(SESSION_DIR);
   console.log(
-    `[diag_startup] node=${getNodeDiag().rssMb}Mb existingChromeProcs=${startupChrome?.count ?? 'unknown'} cg=${startupCg ? `${startupCg.version}:${startupCg.currentMb}/${startupCg.maxMb}Mb oom=${startupCg.oom ?? 'n/a'} oomKill=${startupCg.oomKill ?? 'n/a'}` : 'n/a'} shm=${shmStats.freeMb ?? 'n/a'}/${shmStats.totalMb ?? 'n/a'}Mb(w=${shmStats.writable}) tmp=${tmpStats.freeMb ?? 'n/a'}/${tmpStats.totalMb ?? 'n/a'}Mb(w=${tmpStats.writable}) sessionDir=${sessionStats.freeMb ?? 'n/a'}/${sessionStats.totalMb ?? 'n/a'}Mb(w=${sessionStats.writable})`
+    `[diag_startup] node=${getNodeDiag().rssMb}Mb existingChromeProcs=${startupChrome?.count ?? 'unknown'} cg=${startupCg ? `${startupCg.version}:${startupCg.currentMb}/${startupCg.maxMb}Mb anon=${startupCg.anonMb ?? 'n/a'}Mb file=${startupCg.fileMb ?? 'n/a'}Mb oom=${startupCg.oom ?? 'n/a'} oomKill=${startupCg.oomKill ?? 'n/a'}` : 'n/a'} shm=${shmStats.freeMb ?? 'n/a'}/${shmStats.totalMb ?? 'n/a'}Mb(w=${shmStats.writable}) tmp=${tmpStats.freeMb ?? 'n/a'}/${tmpStats.totalMb ?? 'n/a'}Mb(w=${tmpStats.writable}) sessionDir=${sessionStats.freeMb ?? 'n/a'}/${sessionStats.totalMb ?? 'n/a'}Mb(w=${sessionStats.writable})`
   );
+  if (startupCg && typeof startupCg.maxMb === 'number' && startupCg.maxMb <= 1200 && MAX_SESSIONS > 1) {
+    console.warn(`[config] WARNING: MAX_SESSIONS=${MAX_SESSIONS} in a ${startupCg.maxMb} MB container risks OOM crashes. Set MAX_SESSIONS=1.`);
+  }
   if (process.env.RAILWAY_ENVIRONMENT && !SESSION_DIR.startsWith('/data')) {
     console.warn(`[config] WARNING: SESSION_DIR (${SESSION_DIR}) is not under /data. Attach a Railway Volume at /data and set SESSION_DIR=/data/sessions for persistence.`);
   }

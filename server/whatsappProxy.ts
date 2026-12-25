@@ -602,8 +602,14 @@ export async function sendWhatsAppMessage(
     const elapsedMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : String(err);
     const notSent = message.toLowerCase().includes('message was not sent');
+    const isDeferred409 =
+      /\bHTTP 409\b/.test(message) && /restarting|not connected|still finishing|not ready/i.test(message);
     const isTimeout = !notSent && (message.toLowerCase().includes('abort') || message.toLowerCase().includes('timed out'));
-    console.error(`[whatsapp proxy] ${isTimeout ? 'send_timeout' : 'send_failed'} elapsedMs=${elapsedMs}: ${message}`);
+    if (isDeferred409) {
+      console.warn(`[whatsapp proxy] send_deferred_409 elapsedMs=${elapsedMs}: ${message}`);
+    } else {
+      console.error(`[whatsapp proxy] ${isTimeout ? 'send_timeout' : 'send_failed'} elapsedMs=${elapsedMs}: ${message}`);
+    }
     return {
       confirmed: false,
       status: isTimeout ? 'unknown' : 'failed',
