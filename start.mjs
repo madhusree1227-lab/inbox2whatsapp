@@ -9,7 +9,7 @@ const run = (script, env) => spawn(process.execPath, [script], { stdio: 'inherit
 
 const children = [
   run('whatsapp-service/server.js', {
-    HOST: '127.0.0.1',
+    HOST: '0.0.0.0',
     PORT: WORKER_PORT,
     NODE_OPTIONS: '--max-old-space-size=192',
   }),
