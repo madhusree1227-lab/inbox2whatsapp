@@ -75,6 +75,18 @@ export interface GmailConnectionMeta {
   lastError: string;
 }
 
+export interface GmailSyncStats {
+  syncMode: 'incremental' | 'full_fallback' | 'initial';
+  syncedAt: string;
+  gmailTotalMessages: number;
+  messagesFetched: number;
+  messagesProcessed: number;
+  messagesSaved: number;
+  messagesSkipped: number;
+  failedWrites: number;
+  apiErrors: string[];
+}
+
 export interface WhatsAppSessionMeta {
   userId: string;
   connectionStatus: WhatsAppConnectionStatus;

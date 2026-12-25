@@ -94,6 +94,7 @@ test('retry guard blocks permanent failures and max attempts', () => {
   assert.equal(isPermanentWhatsAppError('Network timeout connecting to service'), false);
   assert.equal(canRetryNotification('failed', true, 1, 3), false);
   assert.equal(canRetryNotification('sent', false, 1, 3), false);
+  assert.equal(canRetryNotification('unknown', false, 1, 3), false);
   assert.equal(canRetryNotification('failed', false, 3, 3), false);
   assert.equal(canRetryNotification('failed', false, 1, 3), true);
 });

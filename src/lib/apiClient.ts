@@ -54,12 +54,17 @@ export async function fetchHealth(): Promise<HealthStatus> {
 
 export async function syncGmailInbox(
   token: string,
-  payload: { historyId?: string; maxResults?: number; knownMessageIds?: string[] }
+  payload: { historyId?: string; maxResults?: number; knownMessageIds?: string[]; forceFullSync?: boolean }
 ): Promise<{
   emailAddress: string;
+  messagesTotal: number;
   historyId: string;
   syncMode: 'incremental' | 'full_fallback' | 'initial';
+  candidateCount: number;
   fetchedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  apiErrors: string[];
   syncedAt: string;
   messages: ParsedGmailMessage[];
 }> {
@@ -97,6 +102,67 @@ export async function disconnectWhatsAppApi(token: string, logout = false): Prom
   return apiRequest('/api/whatsapp/disconnect', token, { method: 'POST', body: { logout } });
 }
 
+async function postWhatsAppSend(
+  url: string,
+  token: string,
+  body: Record<string, unknown>
+): Promise<{
+  confirmed: boolean;
+  status: 'sent' | 'failed' | 'unknown';
+  messageId?: string;
+  recipient?: string;
+  sentAt?: string;
+  error?: string;
+}> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 75000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      confirmed?: boolean;
+      status?: 'sent' | 'failed' | 'unknown';
+      messageId?: string;
+      recipient?: string;
+      sentAt?: string;
+      error?: string;
+    };
+    if (res.status === 401) {
+      throw new ApiAuthError(data.error || 'Session expired. Please reconnect your Google account.');
+    }
+    return {
+      confirmed: Boolean(data.confirmed),
+      status: data.status || (data.confirmed ? 'sent' : 'failed'),
+      messageId: data.messageId,
+      recipient: data.recipient,
+      sentAt: data.sentAt,
+      error: data.error,
+    };
+  } catch (err) {
+    if (err instanceof ApiAuthError) throw err;
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    return {
+      confirmed: false,
+      status: isAbort ? 'unknown' : 'failed',
+      error: isAbort
+        ? 'Timed out waiting for WhatsApp Web send confirmation. Delivery status is unknown — check your chat before resending.'
+        : err instanceof Error
+          ? err.message
+          : 'Failed to reach WhatsApp send endpoint.',
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function sendWhatsAppMessageApi(
   token: string,
   payload: { recipientPhone?: string; message: string }
@@ -108,34 +174,7 @@ export async function sendWhatsAppMessageApi(
   sentAt?: string;
   error?: string;
 }> {
-  const res = await fetch('/api/whatsapp/send', {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    confirmed?: boolean;
-    status?: 'sent' | 'failed' | 'unknown';
-    messageId?: string;
-    recipient?: string;
-    sentAt?: string;
-    error?: string;
-  };
-  if (res.status === 401) {
-    throw new ApiAuthError(data.error || 'Session expired. Please reconnect your Google account.');
-  }
-  return {
-    confirmed: Boolean(data.confirmed),
-    status: data.status || (data.confirmed ? 'sent' : 'failed'),
-    messageId: data.messageId,
-    recipient: data.recipient,
-    sentAt: data.sentAt,
-    error: data.error,
-  };
+  return postWhatsAppSend('/api/whatsapp/send', token, payload);
 }
 
 export async function sendTestWhatsAppApi(
@@ -149,32 +188,5 @@ export async function sendTestWhatsAppApi(
   sentAt?: string;
   error?: string;
 }> {
-  const res = await fetch('/api/whatsapp/test-message', {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ recipientPhone: recipientPhone || '' }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    confirmed?: boolean;
-    status?: 'sent' | 'failed' | 'unknown';
-    messageId?: string;
-    recipient?: string;
-    sentAt?: string;
-    error?: string;
-  };
-  if (res.status === 401) {
-    throw new ApiAuthError(data.error || 'Session expired. Please reconnect your Google account.');
-  }
-  return {
-    confirmed: Boolean(data.confirmed),
-    status: data.status || (data.confirmed ? 'sent' : 'failed'),
-    messageId: data.messageId,
-    recipient: data.recipient,
-    sentAt: data.sentAt,
-    error: data.error,
-  };
+  return postWhatsAppSend('/api/whatsapp/test-message', token, { recipientPhone: recipientPhone || '' });
 }

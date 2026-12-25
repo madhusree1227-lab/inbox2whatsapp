@@ -25,6 +25,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isOwnedPrefixedId(id) {
+      return isSignedIn() && isValidId(id) && id.matches('^' + request.auth.uid + '_[a-zA-Z0-9_\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -193,10 +197,14 @@ service cloud.firestore {
 
     // 3. Emails (strictly owner-scoped for get/list/create/update/delete)
     match /emails/{emailId} {
-      allow get: if isValidId(emailId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isValidId(emailId) && isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(emailId))
+      );
       allow list: if isSignedIn() && existing().userId == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(emailId)
+        && isOwnedPrefixedId(emailId)
         && incoming().emailId == emailId
         && incoming().keys().hasAll(['emailId', 'userId', 'gmailMessageId', 'sender', 'senderEmail', 'subject', 'receivedAt', 'classification', 'importanceScore', 'isSpam', 'aiStatus', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly([
@@ -256,10 +264,14 @@ service cloud.firestore {
 
     // 5. WhatsApp notifications history (strictly owner-scoped, deduplicated by notificationId)
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isValidId(notificationId) && isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(notificationId))
+      );
       allow list: if isSignedIn() && existing().userId == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(notificationId)
+        && isOwnedPrefixedId(notificationId)
         && incoming().notificationId == notificationId
         && incoming().keys().hasAll(['notificationId', 'userId', 'emailId', 'gmailMessageId', 'subject', 'priority', 'messageContent', 'status', 'attempts', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly([

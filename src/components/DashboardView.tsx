@@ -23,6 +23,7 @@ import type {
   AppView,
   EmailRecord,
   GmailConnectionMeta,
+  GmailSyncStats,
   HealthStatus,
   NotificationRecord,
   WhatsAppLiveState,
@@ -34,6 +35,7 @@ interface DashboardViewProps {
   gmailMeta: GmailConnectionMeta | null;
   whatsappState: WhatsAppLiveState | null;
   health: HealthStatus | null;
+  lastSyncStats: GmailSyncStats | null;
   syncing: boolean;
   testingWhatsApp: boolean;
   onSyncNow: () => void;
@@ -68,6 +70,7 @@ export function DashboardView({
   gmailMeta,
   whatsappState,
   health,
+  lastSyncStats,
   syncing,
   testingWhatsApp,
   onSyncNow,
@@ -201,6 +204,63 @@ export function DashboardView({
           </p>
         </div>
       </div>
+
+      {/* Last Gmail Sync Statistics */}
+      {lastSyncStats && (
+        <div
+          className={`rounded-xl border p-4 space-y-3 ${
+            lastSyncStats.failedWrites > 0 || lastSyncStats.apiErrors.length > 0 || (lastSyncStats.messagesFetched === 0 && emails.length === 0)
+              ? 'bg-[#FEF2F2] border-[#FECACA]'
+              : 'bg-white border-[#E4E1EE]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-[#0F172A]">
+              Last Sync Breakdown ({lastSyncStats.syncMode.replace('_', ' ')})
+            </p>
+            <p className="text-xs text-[#64748B] tabular-nums">
+              Mailbox total: {lastSyncStats.gmailTotalMessages} · {formatDateTime(lastSyncStats.syncedAt)}
+            </p>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs">
+            <div>
+              <p className="text-[#64748B]">Fetched</p>
+              <p className="font-semibold text-[#0F172A] tabular-nums">{lastSyncStats.messagesFetched}</p>
+            </div>
+            <div>
+              <p className="text-[#64748B]">Processed</p>
+              <p className="font-semibold text-[#0F172A] tabular-nums">{lastSyncStats.messagesProcessed}</p>
+            </div>
+            <div>
+              <p className="text-[#64748B]">Saved</p>
+              <p className="font-semibold text-[#15803D] tabular-nums">{lastSyncStats.messagesSaved}</p>
+            </div>
+            <div>
+              <p className="text-[#64748B]">Skipped</p>
+              <p className="font-semibold text-[#475569] tabular-nums">{lastSyncStats.messagesSkipped}</p>
+            </div>
+            <div>
+              <p className="text-[#64748B]">Failed Writes</p>
+              <p className={`font-semibold tabular-nums ${lastSyncStats.failedWrites > 0 ? 'text-[#DC2626]' : 'text-[#0F172A]'}`}>
+                {lastSyncStats.failedWrites}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#64748B]">API Errors</p>
+              <p className={`font-semibold tabular-nums ${lastSyncStats.apiErrors.length > 0 ? 'text-[#DC2626]' : 'text-[#0F172A]'}`}>
+                {lastSyncStats.apiErrors.length}
+              </p>
+            </div>
+          </div>
+          {lastSyncStats.apiErrors.length > 0 && (
+            <div className="text-xs text-[#991B1B] space-y-1 pt-1 border-t border-[#FECACA]">
+              {lastSyncStats.apiErrors.map((errMsg, idx) => (
+                <p key={idx} className="break-words">{errMsg}</p>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 6 KPI Stat Cards */}
       <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">

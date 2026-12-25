@@ -33,6 +33,7 @@ export async function upsertUserProfile(user: User): Promise<void> {
   const uid = safeUserId(user.uid);
   const path = `users/${uid}`;
   const ref = doc(db, 'users', uid);
+  let op: OperationType = OperationType.GET;
   try {
     const existing = await getDoc(ref);
     const name = truncateText(user.displayName || user.email?.split('@')[0] || 'User', 120);
@@ -40,6 +41,7 @@ export async function upsertUserProfile(user: User): Promise<void> {
     const photoUrl = truncateText(user.photoURL || '', 1000);
 
     if (!existing.exists()) {
+      op = OperationType.CREATE;
       await setDoc(ref, {
         userId: uid,
         name,
@@ -49,6 +51,7 @@ export async function upsertUserProfile(user: User): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     } else {
+      op = OperationType.UPDATE;
       await updateDoc(ref, {
         name,
         email,
@@ -57,7 +60,7 @@ export async function upsertUserProfile(user: User): Promise<void> {
       });
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, op, path);
   }
 }
 
@@ -107,6 +110,7 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
   const uid = safeUserId(settings.userId);
   const path = `user_settings/${uid}`;
   const ref = doc(db, 'user_settings', uid);
+  let op: OperationType = OperationType.GET;
   try {
     const snap = await getDoc(ref);
     const payload = {
@@ -144,16 +148,18 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
     };
 
     if (!snap.exists()) {
+      op = OperationType.CREATE;
       await setDoc(ref, {
         userId: uid,
         ...payload,
         createdAt: serverTimestamp(),
       });
     } else {
+      op = OperationType.UPDATE;
       await updateDoc(ref, payload);
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, op, path);
   }
 }
 
@@ -181,6 +187,7 @@ export async function saveGmailConnection(meta: GmailConnectionMeta): Promise<vo
   const uid = safeUserId(meta.userId);
   const path = `gmail_connections/${uid}`;
   const ref = doc(db, 'gmail_connections', uid);
+  let op: OperationType = OperationType.GET;
   try {
     const snap = await getDoc(ref);
     const payload = {
@@ -192,12 +199,14 @@ export async function saveGmailConnection(meta: GmailConnectionMeta): Promise<vo
       updatedAt: serverTimestamp(),
     };
     if (!snap.exists()) {
+      op = OperationType.CREATE;
       await setDoc(ref, { userId: uid, ...payload });
     } else {
+      op = OperationType.UPDATE;
       await updateDoc(ref, payload);
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, op, path);
   }
 }
 
@@ -226,6 +235,7 @@ export async function saveWhatsAppSessionMeta(meta: WhatsAppSessionMeta): Promis
   const uid = safeUserId(meta.userId);
   const path = `whatsapp_sessions/${uid}`;
   const ref = doc(db, 'whatsapp_sessions', uid);
+  let op: OperationType = OperationType.GET;
   try {
     const snap = await getDoc(ref);
     const payload = {
@@ -238,12 +248,14 @@ export async function saveWhatsAppSessionMeta(meta: WhatsAppSessionMeta): Promis
       updatedAt: serverTimestamp(),
     };
     if (!snap.exists()) {
+      op = OperationType.CREATE;
       await setDoc(ref, { userId: uid, ...payload });
     } else {
+      op = OperationType.UPDATE;
       await updateDoc(ref, payload);
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, op, path);
   }
 }
 
@@ -264,9 +276,16 @@ export async function saveEmailRecord(record: EmailRecord): Promise<void> {
   const emailId = safeUserId(record.emailId);
   const path = `emails/${emailId}`;
   const ref = doc(db, 'emails', emailId);
+  const safeScore = (value: number): number =>
+    Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : 0;
+  const safeUrgency = ['critical', 'high', 'medium', 'low', 'none'].includes(record.urgency)
+    ? record.urgency
+    : 'low';
+  let op: OperationType = OperationType.GET;
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
+      op = OperationType.CREATE;
       await setDoc(ref, {
         emailId,
         userId: safeUserId(record.userId),
@@ -281,19 +300,19 @@ export async function saveEmailRecord(record: EmailRecord): Promise<void> {
         receivedAt: truncateText(record.receivedAt, 64),
         classification: record.classification,
         userCorrected: Boolean(record.userCorrected),
-        importanceScore: Math.max(0, Math.min(100, Math.round(record.importanceScore))),
-        urgency: record.urgency,
+        importanceScore: safeScore(record.importanceScore),
+        urgency: safeUrgency,
         aiSummary: truncateText(record.aiSummary, 1000),
         reason: truncateText(record.reason, 1000),
         actionRequired: truncateText(record.actionRequired, 500),
         deadline: truncateText(record.deadline, 160),
         isSpam: Boolean(record.isSpam),
-        spamScore: Math.max(0, Math.min(100, Math.round(record.spamScore))),
+        spamScore: safeScore(record.spamScore),
         spamSignals: (record.spamSignals || []).slice(0, 15).map((s) => truncateText(s, 220)),
         attachments: (record.attachments || []).slice(0, 20).map((a) => ({
           filename: truncateText(a.filename, 160),
           mimeType: truncateText(a.mimeType, 100),
-          size: Number(a.size || 0),
+          size: Number.isFinite(a.size) ? Math.max(0, Math.round(a.size)) : 0,
           risky: Boolean(a.risky),
           ...(a.riskReason ? { riskReason: truncateText(a.riskReason, 160) } : {}),
         })),
@@ -303,16 +322,17 @@ export async function saveEmailRecord(record: EmailRecord): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     } else {
+      op = OperationType.UPDATE;
       await updateDoc(ref, {
         classification: record.classification,
-        importanceScore: Math.max(0, Math.min(100, Math.round(record.importanceScore))),
-        urgency: record.urgency,
+        importanceScore: safeScore(record.importanceScore),
+        urgency: safeUrgency,
         aiSummary: truncateText(record.aiSummary, 1000),
         reason: truncateText(record.reason, 1000),
         actionRequired: truncateText(record.actionRequired, 500),
         deadline: truncateText(record.deadline, 160),
         isSpam: Boolean(record.isSpam),
-        spamScore: Math.max(0, Math.min(100, Math.round(record.spamScore))),
+        spamScore: safeScore(record.spamScore),
         spamSignals: (record.spamSignals || []).slice(0, 15).map((s) => truncateText(s, 220)),
         aiStatus: record.aiStatus,
         processedAt: truncateText(record.processedAt, 64),
@@ -320,7 +340,7 @@ export async function saveEmailRecord(record: EmailRecord): Promise<void> {
       });
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, op, path);
   }
 }
 
@@ -365,9 +385,14 @@ export async function saveNotificationRecord(record: NotificationRecord): Promis
   const notificationId = safeUserId(record.notificationId);
   const path = `notifications/${notificationId}`;
   const ref = doc(db, 'notifications', notificationId);
+  const safeAttempts = Number.isFinite(record.attempts)
+    ? Math.max(0, Math.min(20, Math.round(record.attempts)))
+    : 0;
+  let op: OperationType = OperationType.GET;
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
+      op = OperationType.CREATE;
       await setDoc(ref, {
         notificationId,
         userId: safeUserId(record.userId),
@@ -382,7 +407,7 @@ export async function saveNotificationRecord(record: NotificationRecord): Promis
         messageContent: truncateText(record.messageContent, 4000),
         status: record.status,
         permanentFailure: Boolean(record.permanentFailure),
-        attempts: Math.max(0, Math.min(20, Math.round(record.attempts))),
+        attempts: safeAttempts,
         errorDetails: truncateText(record.errorDetails, 500),
         sentAt: truncateText(record.sentAt, 64),
         createdAt: serverTimestamp(),
@@ -391,17 +416,18 @@ export async function saveNotificationRecord(record: NotificationRecord): Promis
     } else {
       const existing = snap.data() as NotificationRecord;
       if (existing.status === 'sent') return;
+      op = OperationType.UPDATE;
       await updateDoc(ref, {
         status: record.status,
         permanentFailure: Boolean(record.permanentFailure),
-        attempts: Math.max(0, Math.min(20, Math.round(record.attempts))),
+        attempts: safeAttempts,
         errorDetails: truncateText(record.errorDetails, 500),
         sentAt: truncateText(record.sentAt, 64),
         updatedAt: serverTimestamp(),
       });
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, op, path);
   }
 }
 

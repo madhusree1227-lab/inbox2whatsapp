@@ -292,7 +292,7 @@ async function probeWorkerHealth(baseUrl: string): Promise<string | null> {
 
 async function callWorker<T>(
   path: string,
-  options: { method: 'GET' | 'POST'; userId: string; body?: Record<string, unknown> }
+  options: { method: 'GET' | 'POST'; userId: string; body?: Record<string, unknown>; timeoutMs?: number }
 ): Promise<T> {
   const cfg = getWhatsAppConfig();
   if (!cfg.configured || !cfg.baseUrl) {
@@ -307,8 +307,9 @@ async function callWorker<T>(
     throw new Error('Invalid authenticated user identifier for WhatsApp session.');
   }
 
+  const timeoutMs = options.timeoutMs ?? 15000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     // Only set Content-Type on requests that actually include a JSON body.
@@ -554,9 +555,15 @@ export async function sendWhatsAppMessage(
     };
   }
 
+  const startedAt = Date.now();
+  const target = (input.recipientPhone || '').trim() ? 'phone' : 'self';
+  console.log(`[whatsapp proxy] send_started target=${target} len=${input.message.length}`);
+
   try {
     const res = await callWorker<{
       confirmed?: boolean;
+      status?: 'sent' | 'failed' | 'unknown';
+      timedOut?: boolean;
       messageId?: string;
       recipient?: string;
       sentAt?: string;
@@ -564,6 +571,7 @@ export async function sendWhatsAppMessage(
     }>('/internal/whatsapp/send', {
       method: 'POST',
       userId,
+      timeoutMs: 68000,
       body: {
         userId,
         recipientPhone: input.recipientPhone || '',
@@ -571,7 +579,9 @@ export async function sendWhatsAppMessage(
       },
     });
 
+    const elapsedMs = Date.now() - startedAt;
     if (res.confirmed) {
+      console.log(`[whatsapp proxy] send_completed messageId=${res.messageId || 'unknown'} elapsedMs=${elapsedMs}`);
       return {
         confirmed: true,
         status: 'sent',
@@ -581,19 +591,24 @@ export async function sendWhatsAppMessage(
       };
     }
 
+    const status = res.status === 'failed' ? 'failed' : 'unknown';
+    console.warn(`[whatsapp proxy] send_unconfirmed status=${status} elapsedMs=${elapsedMs}: ${res.error || 'none'}`);
     return {
       confirmed: false,
-      status: 'unknown',
+      status,
       error: res.error || 'Delivery could not be confirmed by the WhatsApp Web worker.',
     };
   } catch (err) {
+    const elapsedMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : String(err);
-    const isTimeout = message.toLowerCase().includes('abort');
+    const notSent = message.toLowerCase().includes('message was not sent');
+    const isTimeout = !notSent && (message.toLowerCase().includes('abort') || message.toLowerCase().includes('timed out'));
+    console.error(`[whatsapp proxy] ${isTimeout ? 'send_timeout' : 'send_failed'} elapsedMs=${elapsedMs}: ${message}`);
     return {
       confirmed: false,
       status: isTimeout ? 'unknown' : 'failed',
       error: isTimeout
-        ? 'Request timed out waiting for WhatsApp Web send confirmation. Delivery status is unknown.'
+        ? 'Request timed out waiting for WhatsApp Web send confirmation. Delivery status is unknown — check your chat before resending to avoid duplicates.'
         : message,
     };
   }

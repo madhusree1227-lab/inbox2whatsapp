@@ -212,7 +212,7 @@ export function canRetryNotification(
   attempts: number,
   maxAttempts: number = 3
 ): boolean {
-  if (status === 'sent' || status === 'sending') return false;
+  if (status === 'sent' || status === 'sending' || status === 'unknown') return false;
   if (permanentFailure) return false;
   return attempts < maxAttempts;
 }

@@ -31,6 +31,17 @@ const QR_MAX_RETRIES = 6; // an unscanned browser is closed after a few minutes
 const MAX_RECONNECTS = 5;
 const MAX_MESSAGE_LENGTH = 4096;
 const USER_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const rawProtocolTimeout = Number(process.env.PUPPETEER_PROTOCOL_TIMEOUT_MS || 120000);
+const PUPPETEER_PROTOCOL_TIMEOUT_MS =
+  Number.isFinite(rawProtocolTimeout) && rawProtocolTimeout >= 30000 ? Math.floor(rawProtocolTimeout) : 120000;
+
+function readPackageVersion(pkgName) {
+  try {
+    return require(`${pkgName}/package.json`).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 fs.mkdirSync(SESSION_DIR, { recursive: true, mode: 0o700 });
 
@@ -76,6 +87,8 @@ async function destroyClient(client, initialized) {
 
 async function close(session) {
   session.closed = true;
+  session.sendInFlight = false;
+  session.sendInFlightStartedAt = null;
   clearTimeout(session.retryTimer);
   const { client } = session;
   await destroyClient(client, session.initialized);
@@ -111,6 +124,8 @@ function start(userId, attempts = 0) {
     accountPhone: null,
     connectedAt: null,
     lastActiveAt: null,
+    sendInFlight: false,
+    sendInFlightStartedAt: null,
   };
   sessions.set(userId, session);
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
@@ -126,7 +141,19 @@ function start(userId, attempts = 0) {
     puppeteer: {
       headless: true,
       executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run'],
+      protocolTimeout: PUPPETEER_PROTOCOL_TIMEOUT_MS,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--no-first-run',
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-extensions',
+        '--disable-default-apps',
+      ],
       handleSIGINT: false,
       handleSIGTERM: false,
       handleSIGHUP: false,
@@ -306,44 +333,228 @@ app.post('/internal/whatsapp/disconnect', async (req, res) => {
   res.json({ status: 'disconnected', message });
 });
 
+// Timeout hierarchy (must remain coordinated with server/whatsappProxy.ts and src/lib/apiClient.ts):
+// Worker state (5s) + lookup (12s) + send (45s) = 62s <= Proxy (68s) < Client (75s) < Puppeteer protocolTimeout (120s).
+const STATE_CHECK_TIMEOUT_MS = 5000;
+const NUMBER_LOOKUP_TIMEOUT_MS = 12000;
+const SEND_MESSAGE_TIMEOUT_MS = 45000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`);
+      err.code = 'ETIMEDOUT';
+      reject(err);
+    }, ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function isBrowserDisconnectedError(err) {
+  const text = `${err?.name || ''} ${err?.message || ''}`.toLowerCase();
+  return (
+    text.includes('session closed') ||
+    text.includes('target closed') ||
+    text.includes('browser disconnected') ||
+    text.includes('execution context was destroyed')
+  );
+}
+
 app.post('/internal/whatsapp/send', async (req, res) => {
-  const reject = (code, error) => res.status(code).json({ confirmed: false, error });
+  const startedAt = Date.now();
+  const reject = (code, error, extra = {}) =>
+    res.status(code).json({ confirmed: false, error, ...extra });
   const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
   const phone = String(req.body?.recipientPhone || '').replace(/\D/g, '');
+  const targetType = phone ? 'phone' : 'self';
 
-  if (!message || message.length > MAX_MESSAGE_LENGTH) return reject(400, 'Message is empty or too long.');
-  if (req.body?.recipientPhone && (phone.length < 7 || phone.length > 15)) {
-    return reject(400, 'Enter the phone number with its country code.');
+  if (!message || message.length > MAX_MESSAGE_LENGTH) {
+    return reject(400, 'Message is empty or too long.', { status: 'failed' });
   }
+  if (req.body?.recipientPhone && (phone.length < 7 || phone.length > 15)) {
+    return reject(400, 'Enter the phone number with its country code.', { status: 'failed' });
+  }
+
   const session = sessions.get(req.userId);
   if (session?.status !== 'connected' || !session.client) {
-    return reject(409, 'Personal WhatsApp is not connected.');
+    return reject(409, 'Personal WhatsApp is not connected.', { status: 'failed' });
   }
 
-  let chatId;
-  try {
-    // No recipient means "send to myself".
-    chatId = phone ? (await session.client.getNumberId(phone))?._serialized : session.client.info?.wid?._serialized;
-  } catch (err) {
-    log(req.userId, `number lookup failed: ${err.message}`);
-    return reject(502, 'Could not look up that number.');
+  // Prevent concurrent Runtime.callFunctionOn evaluations from overloading the single Chromium page.
+  if (session.sendInFlight) {
+    const runningMs = session.sendInFlightStartedAt ? Date.now() - session.sendInFlightStartedAt : 0;
+    if (runningMs < PUPPETEER_PROTOCOL_TIMEOUT_MS + 15000) {
+      log(req.userId, `send_rejected_busy runningMs=${runningMs}`);
+      return reject(
+        409,
+        'Another WhatsApp send is still finishing in the browser. Wait a moment before retrying.',
+        { status: 'failed' }
+      );
+    }
+    log(req.userId, `send_lock_reset_stale runningMs=${runningMs}`);
+    session.sendInFlight = false;
+    session.sendInFlightStartedAt = null;
   }
-  if (!chatId) return reject(400, 'Number is not registered on WhatsApp.');
 
-  // Past this point a failure may still have sent the message: report "unknown".
+  session.sendInFlight = true;
+  session.sendInFlightStartedAt = startedAt;
+  let handoffToSendPromise = false;
+
   try {
-    const sent = await session.client.sendMessage(chatId, message);
-    if (!sent?.id) return reject(202, 'WhatsApp did not confirm the message.');
-    session.lastActiveAt = new Date().toISOString();
-    res.json({
-      confirmed: true,
-      messageId: sent.id._serialized,
-      recipient: chatId.split('@')[0],
-      sentAt: session.lastActiveAt,
-    });
-  } catch (err) {
-    log(req.userId, `send failed: ${err.message}`);
-    reject(202, 'Sending failed part way; check the chat before retrying.');
+    log(req.userId, `send_started target=${targetType} len=${message.length} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS}`);
+
+    // Synchronous browser/page liveness check (cannot block on CDP).
+    const browserConnected = session.client.pupBrowser?.isConnected?.();
+    const pageClosed = session.client.pupPage?.isClosed?.();
+    if (browserConnected === false || pageClosed === true) {
+      log(req.userId, `liveness_check_failed browserConnected=${browserConnected} pageClosed=${pageClosed}`);
+      end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
+      return reject(409, 'WhatsApp Web browser disconnected. Please reconnect and try again.', { status: 'failed' });
+    }
+    log(req.userId, `liveness_check_ok browserConnected=${browserConnected ?? 'unknown'} pageClosed=${pageClosed ?? 'unknown'}`);
+
+    const stateStartedAt = Date.now();
+    log(req.userId, 'state_check_started');
+    try {
+      const waState = await withTimeout(session.client.getState(), STATE_CHECK_TIMEOUT_MS, 'WhatsApp state check');
+      log(req.userId, `state_check_completed state=${waState || 'unknown'} elapsedMs=${Date.now() - stateStartedAt}`);
+      if (waState && waState !== 'CONNECTED') {
+        return reject(409, `WhatsApp Web session is not ready (state: ${waState}). Wait a moment or reconnect.`, {
+          status: 'failed',
+        });
+      }
+    } catch (err) {
+      log(req.userId, `state_check_failed elapsedMs=${Date.now() - stateStartedAt}: ${err.message}`);
+      if (isBrowserDisconnectedError(err)) {
+        end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
+      }
+      return reject(503, 'WhatsApp Web browser is unresponsive. Please wait a moment or reconnect.', {
+        status: 'failed',
+      });
+    }
+
+    const resolveStartedAt = Date.now();
+    log(req.userId, `recipient_resolve_started target=${targetType}`);
+    let chatId;
+    try {
+      // No recipient means "send to myself" (avoids getNumberId CDP lookup).
+      if (phone) {
+        const numberId = await withTimeout(
+          session.client.getNumberId(phone),
+          NUMBER_LOOKUP_TIMEOUT_MS,
+          'Recipient number lookup'
+        );
+        chatId = numberId?._serialized;
+      } else {
+        chatId = session.client.info?.wid?._serialized;
+      }
+      log(
+        req.userId,
+        `recipient_resolve_completed target=${targetType} found=${Boolean(chatId)} elapsedMs=${Date.now() - resolveStartedAt}`
+      );
+    } catch (err) {
+      const isTimeout = err?.code === 'ETIMEDOUT';
+      log(
+        req.userId,
+        `${isTimeout ? 'recipient_resolve_timeout' : 'recipient_resolve_failed'} target=${targetType} elapsedMs=${Date.now() - resolveStartedAt}: ${err.message}`
+      );
+      if (isBrowserDisconnectedError(err)) {
+        end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
+      }
+      return reject(
+        isTimeout ? 504 : 502,
+        isTimeout
+          ? 'Timed out checking the recipient number on WhatsApp. Message was not sent.'
+          : 'Could not look up that number. Message was not sent.',
+        { status: 'failed', timedOut: isTimeout }
+      );
+    }
+    if (!chatId) {
+      return reject(
+        400,
+        phone ? 'Number is not registered on WhatsApp.' : 'Could not resolve your own WhatsApp ID. Please reconnect.',
+        { status: 'failed' }
+      );
+    }
+
+    // Past this point a failure or timeout may still have delivered the message: report "unknown"
+    // so callers do not automatically retry and create duplicates.
+    const sendStartedAt = Date.now();
+    log(req.userId, `send_message_started target=${targetType} sendSeen=false`);
+
+    // sendSeen: false avoids the whatsapp-web.js 1.34.x hang on markSeen/markedUnread
+    // (especially when sending self-chat messages on freshly synced accounts).
+    const rawSendPromise = session.client.sendMessage(chatId, message, { sendSeen: false });
+    handoffToSendPromise = true;
+    // Always observe completion/rejection so a timed-out send neither triggers unhandledRejection
+    // nor releases sendInFlight while Chromium is still executing the previous evaluation.
+    rawSendPromise.then(
+      () => {
+        if (session.sendInFlightStartedAt === startedAt) {
+          session.sendInFlight = false;
+          session.sendInFlightStartedAt = null;
+        }
+      },
+      (bgErr) => {
+        if (session.sendInFlightStartedAt === startedAt) {
+          session.sendInFlight = false;
+          session.sendInFlightStartedAt = null;
+        }
+        const elapsedAfterStart = Date.now() - sendStartedAt;
+        if (elapsedAfterStart > SEND_MESSAGE_TIMEOUT_MS) {
+          log(req.userId, `send_message_late_error sendElapsedMs=${elapsedAfterStart}: ${bgErr?.message || bgErr}`);
+        }
+      }
+    );
+
+    try {
+      const sent = await withTimeout(rawSendPromise, SEND_MESSAGE_TIMEOUT_MS, 'WhatsApp sendMessage');
+      const totalElapsedMs = Date.now() - startedAt;
+      const sendElapsedMs = Date.now() - sendStartedAt;
+      if (!sent?.id?._serialized) {
+        log(req.userId, `send_unconfirmed sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs}`);
+        return reject(202, 'WhatsApp did not return a message confirmation ID. Delivery status is unknown.', {
+          status: 'unknown',
+        });
+      }
+      session.lastActiveAt = new Date().toISOString();
+      log(
+        req.userId,
+        `send_message_completed messageId=${sent.id._serialized} sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs}`
+      );
+      return res.json({
+        confirmed: true,
+        status: 'sent',
+        messageId: sent.id._serialized,
+        recipient: chatId.split('@')[0],
+        sentAt: session.lastActiveAt,
+      });
+    } catch (err) {
+      const totalElapsedMs = Date.now() - startedAt;
+      const sendElapsedMs = Date.now() - sendStartedAt;
+      const isTimeout = err?.code === 'ETIMEDOUT' || /timed out/i.test(err?.message || '');
+      log(
+        req.userId,
+        `${isTimeout ? 'send_message_timeout' : 'send_message_failed'} sendElapsedMs=${sendElapsedMs} totalElapsedMs=${totalElapsedMs} errName=${err?.name || 'Error'}: ${err?.message || err}`
+      );
+      if (isBrowserDisconnectedError(err)) {
+        end(session, 'disconnected', 'WhatsApp Web browser disconnected. Please reconnect.');
+      }
+      return reject(
+        202,
+        isTimeout
+          ? `Timed out waiting for WhatsApp Web send confirmation after ${Math.round(SEND_MESSAGE_TIMEOUT_MS / 1000)}s. Delivery status is unknown — check your chat before retrying.`
+          : 'Sending failed part way; check the chat before retrying.',
+        { status: 'unknown', timedOut: isTimeout }
+      );
+    }
+  } finally {
+    if (!handoffToSendPromise && session.sendInFlightStartedAt === startedAt) {
+      session.sendInFlight = false;
+      session.sendInFlightStartedAt = null;
+    }
   }
 });
 
@@ -366,7 +577,9 @@ const server = app.listen(PORT, '0.0.0.0', (err) => {
     process.exit(1);
   }
   console.log(`[http] listening on 0.0.0.0:${PORT}`);
-  console.log(`[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} secretConfigured=true`);
+  console.log(
+    `[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} wwebjs=${readPackageVersion('whatsapp-web.js')} puppeteer=${readPackageVersion('puppeteer')} secretConfigured=true`
+  );
   if (process.env.RAILWAY_ENVIRONMENT && !SESSION_DIR.startsWith('/data')) {
     console.warn(`[config] WARNING: SESSION_DIR (${SESSION_DIR}) is not under /data. Attach a Railway Volume at /data and set SESSION_DIR=/data/sessions for persistence.`);
   }

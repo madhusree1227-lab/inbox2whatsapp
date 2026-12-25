@@ -24,8 +24,33 @@ async function gmailFetch<T>(url: string, accessToken: string): Promise<T> {
   }
   if (response.status === 403) {
     const errText = await response.text().catch(() => '');
+    let message = '';
+    let reason = '';
+    try {
+      const parsed = JSON.parse(errText) as {
+        error?: { message?: string; errors?: Array<{ reason?: string }> };
+      };
+      message = parsed?.error?.message || '';
+      reason = parsed?.error?.errors?.[0]?.reason || '';
+    } catch {
+      message = errText.trim();
+    }
+
+    if (
+      reason === 'accessNotConfigured' ||
+      /Gmail API has not been used in project/i.test(message) ||
+      /SERVICE_DISABLED/i.test(errText)
+    ) {
+      const urlMatch = message.match(/https:\/\/console\.(?:developers|cloud)\.google\.com\/\S+/);
+      const enableUrl = urlMatch ? urlMatch[0].replace(/[).,]+$/, '') : 'https://console.cloud.google.com/apis/library/gmail.googleapis.com';
+      throw new GmailAuthError(
+        `Gmail API is disabled in your Google Cloud project. Enable it here: ${enableUrl} — then wait 1–2 minutes and click Sync again.`,
+        403
+      );
+    }
+
     throw new GmailAuthError(
-      `Gmail API permission denied. Ensure Gmail access was granted. ${errText.slice(0, 160)}`,
+      `Gmail API permission denied. Ensure Gmail access was granted. ${message.slice(0, 320)}`,
       403
     );
   }
@@ -69,22 +94,35 @@ export async function fetchGmailMessagesBatch(
     historyId?: string;
     maxResults?: number;
     knownMessageIds?: string[];
+    forceFullSync?: boolean;
   }
 ): Promise<{
   profile: GmailProfile;
   messages: ParsedGmailMessage[];
   historyId: string;
   syncMode: 'incremental' | 'full_fallback' | 'initial';
+  candidateCount: number;
+  skippedCount: number;
+  failedCount: number;
+  apiErrors: string[];
 }> {
   const profile = await fetchGmailProfile(accessToken);
   const maxResults = Math.max(1, Math.min(50, options.maxResults || 20));
   const knownSet = new Set(options.knownMessageIds || []);
 
   let candidateIds: string[] = [];
+  let rawIdCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+  const apiErrors: string[] = [];
   let syncMode: 'incremental' | 'full_fallback' | 'initial' = 'initial';
   let nextHistoryId = profile.historyId || '';
 
-  if (options.historyId) {
+  // Never trust an incremental historyId checkpoint when the app has zero saved emails
+  // or when a full sync is explicitly requested (prevents poisoned checkpoints after failed writes).
+  const canUseHistory = Boolean(options.historyId) && !options.forceFullSync && knownSet.size > 0;
+
+  if (canUseHistory && options.historyId) {
     try {
       const historyUrl = `${GMAIL_API_BASE}/history?startHistoryId=${encodeURIComponent(
         options.historyId
@@ -93,12 +131,16 @@ export async function fetchGmailMessagesBatch(
       const addedIds: string[] = [];
       for (const entry of historyResp.history || []) {
         for (const item of entry.messagesAdded || []) {
-          if (item.message?.id && !knownSet.has(item.message.id)) {
+          if (item.message?.id) {
             addedIds.push(item.message.id);
           }
         }
       }
-      candidateIds = Array.from(new Set(addedIds)).slice(0, maxResults);
+      const uniqueIds = Array.from(new Set(addedIds));
+      rawIdCount = uniqueIds.length;
+      const filtered = uniqueIds.filter((id) => !knownSet.has(id));
+      skippedCount += uniqueIds.length - filtered.length;
+      candidateIds = filtered.slice(0, maxResults);
       nextHistoryId = historyResp.historyId || profile.historyId || options.historyId;
       syncMode = 'incremental';
     } catch (err) {
@@ -107,17 +149,35 @@ export async function fetchGmailMessagesBatch(
         throw err;
       }
       // Expired or invalid historyId -> safe full inbox fallback
+      apiErrors.push(`History sync expired/failed; fell back to full inbox scan.`);
       syncMode = 'full_fallback';
     }
+  } else if (options.historyId && (options.forceFullSync || knownSet.size === 0)) {
+    syncMode = 'full_fallback';
   }
 
   if (syncMode === 'initial' || syncMode === 'full_fallback') {
-    const listUrl = `${GMAIL_API_BASE}/messages?maxResults=${maxResults}&labelIds=INBOX`;
-    const listResp = await gmailFetch<GmailListResponse>(listUrl, accessToken);
-    candidateIds = (listResp.messages || [])
-      .map((m) => m.id)
-      .filter((id) => id && !knownSet.has(id))
-      .slice(0, maxResults);
+    // Request a slightly larger list so already-known messages don't hide newer/unsaved ones
+    const listLimit = Math.min(100, Math.max(maxResults, knownSet.size > 0 ? maxResults * 2 : maxResults));
+    let listResp = await gmailFetch<GmailListResponse>(
+      `${GMAIL_API_BASE}/messages?maxResults=${listLimit}&labelIds=INBOX`,
+      accessToken
+    );
+
+    // If INBOX is empty but the Gmail account actually contains messages (e.g. archived/categories),
+    // fall back to non-spam, non-trash messages so the user isn't misled by an empty inbox query.
+    if ((!listResp.messages || listResp.messages.length === 0) && (profile.messagesTotal || 0) > 0 && knownSet.size === 0) {
+      listResp = await gmailFetch<GmailListResponse>(
+        `${GMAIL_API_BASE}/messages?maxResults=${listLimit}&q=${encodeURIComponent('-in:spam -in:trash')}`,
+        accessToken
+      );
+    }
+
+    const ids = (listResp.messages || []).map((m) => m.id).filter(Boolean);
+    rawIdCount = ids.length;
+    const filtered = ids.filter((id) => !knownSet.has(id));
+    skippedCount += ids.length - filtered.length;
+    candidateIds = filtered.slice(0, maxResults);
   }
 
   const messages: ParsedGmailMessage[] = [];
@@ -131,9 +191,19 @@ export async function fetchGmailMessagesBatch(
             `${GMAIL_API_BASE}/messages/${encodeURIComponent(id)}?format=full`,
             accessToken
           );
-          return parseGmailMessage(raw);
+          const parsed = parseGmailMessage(raw);
+          if (!parsed || !parsed.gmailMessageId) {
+            failedCount += 1;
+            if (apiErrors.length < 5) apiErrors.push(`Message ${id} could not be parsed.`);
+            return null;
+          }
+          return parsed;
         } catch (err) {
           if (err instanceof GmailAuthError) throw err;
+          failedCount += 1;
+          if (apiErrors.length < 5) {
+            apiErrors.push(err instanceof Error ? err.message.slice(0, 180) : `Failed to fetch message ${id}.`);
+          }
           return null;
         }
       })
@@ -145,11 +215,19 @@ export async function fetchGmailMessagesBatch(
     }
   }
 
+  console.log(
+    `[gmail sync] mode=${syncMode} profileTotal=${profile.messagesTotal} candidates=${rawIdCount} fetched=${messages.length} skipped=${skippedCount} failed=${failedCount}`
+  );
+
   return {
     profile,
     messages,
     historyId: nextHistoryId,
     syncMode,
+    candidateCount: rawIdCount,
+    skippedCount,
+    failedCount,
+    apiErrors,
   };
 }
 

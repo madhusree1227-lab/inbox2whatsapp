@@ -146,6 +146,7 @@ const syncSchema = z.object({
   historyId: z.string().max(128).optional(),
   maxResults: z.number().int().min(1).max(50).optional(),
   knownMessageIds: z.array(z.string().max(128)).max(200).optional(),
+  forceFullSync: z.boolean().optional(),
 });
 
 app.post('/api/gmail/sync', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
@@ -159,9 +160,14 @@ app.post('/api/gmail/sync', verifyGoogleAccessToken, async (req: AuthenticatedRe
     const result = await fetchGmailMessagesBatch(req.accessToken!, parsedBody.data);
     res.json({
       emailAddress: result.profile.emailAddress,
+      messagesTotal: result.profile.messagesTotal,
       historyId: result.historyId,
       syncMode: result.syncMode,
+      candidateCount: result.candidateCount,
       fetchedCount: result.messages.length,
+      skippedCount: result.skippedCount,
+      failedCount: result.failedCount,
+      apiErrors: result.apiErrors,
       syncedAt: new Date().toISOString(),
       messages: result.messages,
     });

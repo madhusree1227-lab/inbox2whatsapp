@@ -20,6 +20,7 @@ import {
   type EmailClassification,
   type EmailRecord,
   type GmailConnectionMeta,
+  type GmailSyncStats,
   type HealthStatus,
   type NotificationRecord,
   type UserSettings,
@@ -93,7 +94,7 @@ export default function App() {
 
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [toast, setToast] = useState<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
@@ -104,6 +105,7 @@ export default function App() {
   const [selectedEmail, setSelectedEmail] = useState<EmailRecord | null>(null);
 
   const [syncing, setSyncing] = useState(false);
+  const [lastSyncStats, setLastSyncStats] = useState<GmailSyncStats | null>(null);
   const [whatsappBusy, setWhatsappBusy] = useState(false);
   const [testingWhatsApp, setTestingWhatsApp] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -113,7 +115,7 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((kind: 'success' | 'error', text: string) => {
+  const showToast = useCallback((kind: 'success' | 'info' | 'error', text: string) => {
     setToast({ kind, text });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
@@ -292,32 +294,22 @@ export default function App() {
     try {
       const activeSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
       const knownIds = emails.map((e) => e.gmailMessageId);
+      const forceFullSync = knownIds.length === 0;
       const syncResp = await syncGmailInbox(accessToken, {
-        historyId: gmailMeta?.historyId || undefined,
+        historyId: forceFullSync ? undefined : gmailMeta?.historyId || undefined,
         maxResults: activeSettings.syncPreferences.maxEmailsPerSync,
         knownMessageIds: knownIds,
+        forceFullSync,
       });
 
-      const updatedMeta: GmailConnectionMeta = {
-        userId: user.uid,
-        gmailAddress: syncResp.emailAddress,
-        connectionStatus: 'connected',
-        lastSyncTime: syncResp.syncedAt,
-        historyId: syncResp.historyId,
-        lastError: '',
-      };
-      await saveGmailConnection(updatedMeta);
-      setGmailMeta(updatedMeta);
-
-      if (syncResp.messages.length === 0) {
-        showToast('success', 'Inbox is already up to date — no new emails found.');
-        return;
-      }
-
       const newlySaved: EmailRecord[] = [];
+      let messagesProcessed = 0;
+      let failedWrites = 0;
       let aiFailures = 0;
+      const apiErrors: string[] = [...(syncResp.apiErrors || [])];
 
       for (const parsed of syncResp.messages) {
+        messagesProcessed += 1;
         const emailId = buildEmailDocId(user.uid, parsed.gmailMessageId);
         const safePreview = activeSettings.privacyPreferences.redactSensitivePreview
           ? redactSensitiveSnippets(parsed.bodyPreview)
@@ -391,34 +383,103 @@ export default function App() {
             aiFailures += 1;
             record.aiStatus = 'error';
             record.reason = err instanceof Error ? err.message : 'AI analysis failed';
+            if (apiErrors.length < 5) apiErrors.push(`AI: ${record.reason}`);
           }
         }
 
-        await saveEmailRecord(record);
-        newlySaved.push(record);
+        try {
+          await saveEmailRecord(record);
+          newlySaved.push(record);
+        } catch (writeErr) {
+          failedWrites += 1;
+          const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+          if (apiErrors.length < 5) apiErrors.push(`Firestore write failed (${emailId}): ${msg}`);
+          continue;
+        }
 
         if (record.aiStatus === 'analyzed') {
-          await dispatchEmailNotification(record, user, accessToken, activeSettings, false);
+          try {
+            await dispatchEmailNotification(record, user, accessToken, activeSettings, false);
+          } catch (notifErr) {
+            if (notifErr instanceof ApiAuthError) throw notifErr;
+            if (apiErrors.length < 5) {
+              apiErrors.push(`Notification error: ${notifErr instanceof Error ? notifErr.message : String(notifErr)}`);
+            }
+          }
         }
       }
 
-      setEmails((prev) => {
-        const merged = new Map<string, EmailRecord>();
-        for (const e of [...newlySaved, ...prev]) merged.set(e.emailId, e);
-        return Array.from(merged.values()).sort(
-          (a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
-        );
-      });
+      const stats: GmailSyncStats = {
+        syncMode: syncResp.syncMode,
+        syncedAt: syncResp.syncedAt,
+        gmailTotalMessages: syncResp.messagesTotal,
+        messagesFetched: syncResp.messages.length,
+        messagesProcessed,
+        messagesSaved: newlySaved.length,
+        messagesSkipped: syncResp.skippedCount,
+        failedWrites,
+        apiErrors,
+      };
+      setLastSyncStats(stats);
+      console.info('[inBox2Whatsapp Sync]', stats);
 
-      if (aiFailures > 0) {
+      if (newlySaved.length > 0) {
+        setEmails((prev) => {
+          const merged = new Map<string, EmailRecord>();
+          for (const e of [...newlySaved, ...prev]) merged.set(e.emailId, e);
+          return Array.from(merged.values()).sort(
+            (a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
+          );
+        });
+      }
+
+      // Only advance historyId when every fetched message was fetched and persisted cleanly.
+      // This prevents permanently skipping emails if a Firestore write or Gmail call fails.
+      const shouldAdvanceHistory =
+        failedWrites === 0 &&
+        syncResp.failedCount === 0 &&
+        (newlySaved.length > 0 || knownIds.length > 0);
+      const nextHistoryId = shouldAdvanceHistory ? syncResp.historyId : knownIds.length === 0 ? '' : gmailMeta?.historyId || '';
+
+      const updatedMeta: GmailConnectionMeta = {
+        userId: user.uid,
+        gmailAddress: syncResp.emailAddress,
+        connectionStatus: failedWrites > 0 ? 'error' : 'connected',
+        lastSyncTime: syncResp.syncedAt,
+        historyId: nextHistoryId,
+        lastError: failedWrites > 0 || syncResp.failedCount > 0 ? apiErrors[0] || 'One or more messages failed to sync.' : '',
+      };
+      await saveGmailConnection(updatedMeta);
+      setGmailMeta(updatedMeta);
+
+      if (failedWrites > 0 || syncResp.failedCount > 0) {
         showToast(
           'error',
-          `Synced ${newlySaved.length} email(s), but AI classification failed on ${aiFailures}.`
+          `Sync incomplete: saved ${newlySaved.length}/${syncResp.messages.length} email(s). ${failedWrites} write failure(s), ${syncResp.failedCount} API failure(s).`
+        );
+      } else if (syncResp.messages.length === 0 && knownIds.length === 0) {
+        showToast(
+          'error',
+          syncResp.messagesTotal > 0
+            ? `Gmail reports ${syncResp.messagesTotal} message(s), but 0 were fetched. Check Gmail permissions or reconnect your Google account.`
+            : 'Gmail returned 0 messages for this account.'
+        );
+      } else if (newlySaved.length === 0) {
+        showToast(
+          'info',
+          syncResp.skippedCount > 0
+            ? `No new emails saved (${syncResp.skippedCount} already synced).`
+            : 'No new emails found — inbox is already up to date.'
+        );
+      } else if (aiFailures > 0) {
+        showToast(
+          'error',
+          `Saved ${newlySaved.length} email(s), but AI classification failed on ${aiFailures}.`
         );
       } else {
         showToast(
           'success',
-          `Synced & analyzed ${newlySaved.length} new email${newlySaved.length === 1 ? '' : 's'}.`
+          `Fetched ${syncResp.messages.length} and saved ${newlySaved.length} email${newlySaved.length === 1 ? '' : 's'}.`
         );
       }
     } catch (err) {
@@ -681,9 +742,20 @@ export default function App() {
         settings?.notificationPreferences.recipientPhone
       );
       if (result.confirmed) {
-        showToast('success', 'Test alert confirmed sent to your personal WhatsApp!');
+        showToast(
+          'success',
+          result.messageId
+            ? `Test alert confirmed sent (ID: ${result.messageId.slice(-12)}).`
+            : 'Test alert confirmed sent to your personal WhatsApp!'
+        );
       } else {
-        showToast('error', result.error || 'Test message could not be confirmed.');
+        showToast(
+          'error',
+          result.error ||
+            (result.status === 'unknown'
+              ? 'Delivery status is unknown. Check your WhatsApp chat before retrying.'
+              : 'Test message could not be sent.')
+        );
       }
     } catch (err) {
       if (err instanceof ApiAuthError) {
@@ -880,11 +952,15 @@ export default function App() {
                 className={`flex items-start gap-2.5 px-4 py-3 rounded-xl border shadow-lg text-sm ${
                   toast.kind === 'success'
                     ? 'bg-white border-[#BBF7D0] text-[#166534]'
-                    : 'bg-white border-[#FECACA] text-[#991B1B]'
+                    : toast.kind === 'info'
+                      ? 'bg-white border-[#CBD5E1] text-[#334155]'
+                      : 'bg-white border-[#FECACA] text-[#991B1B]'
                 }`}
               >
                 {toast.kind === 'success' ? (
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : toast.kind === 'info' ? (
+                  <Inbox className="w-4 h-4 shrink-0 mt-0.5 text-[#475569]" />
                 ) : (
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 )}
@@ -909,6 +985,7 @@ export default function App() {
                 gmailMeta={gmailMeta}
                 whatsappState={whatsappState}
                 health={health}
+                lastSyncStats={lastSyncStats}
                 syncing={syncing}
                 testingWhatsApp={testingWhatsApp}
                 onSyncNow={handleSyncNow}

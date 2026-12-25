@@ -231,3 +231,94 @@ test('proxy rejects HTML 200 and empty 200 responses and checks /health returns 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup vs busy vs unknown send timeout', async () => {
+  let mode: 'sent' | 'unknown_timeout' | 'failed_lookup' | 'busy_409' = 'sent';
+  const server = http.createServer((_req, res) => {
+    if (mode === 'sent') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          confirmed: true,
+          status: 'sent',
+          messageId: 'true_1234567890@c.us_ABC123',
+          recipient: '1234567890',
+          sentAt: '2026-12-25T10:00:00.000Z',
+        })
+      );
+      return;
+    }
+    if (mode === 'unknown_timeout') {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          confirmed: false,
+          status: 'unknown',
+          timedOut: true,
+          error: 'Timed out waiting for WhatsApp Web send confirmation after 45s.',
+        })
+      );
+      return;
+    }
+    if (mode === 'busy_409') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          confirmed: false,
+          status: 'failed',
+          error: 'Another WhatsApp send is still finishing in the browser. Wait a moment before retrying.',
+        })
+      );
+      return;
+    }
+    res.writeHead(504, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        confirmed: false,
+        status: 'failed',
+        timedOut: true,
+        error: 'Timed out checking the recipient number on WhatsApp. Message was not sent.',
+      })
+    );
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+
+  try {
+    process.env.WHATSAPP_SERVICE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.WHATSAPP_SERVICE_SECRET = 'c'.repeat(40);
+
+    mode = 'sent';
+    const sent = await sendWhatsAppMessage('user_1', { message: 'Hi' });
+    assert.equal(sent.confirmed, true);
+    assert.equal(sent.status, 'sent');
+    assert.equal(sent.messageId, 'true_1234567890@c.us_ABC123');
+
+    mode = 'unknown_timeout';
+    const unknown = await sendWhatsAppMessage('user_1', { message: 'Hi' });
+    assert.equal(unknown.confirmed, false);
+    assert.equal(unknown.status, 'unknown');
+    assert.match(unknown.error || '', /Timed out waiting/);
+
+    mode = 'failed_lookup';
+    const failed = await sendWhatsAppMessage('user_1', { recipientPhone: '+15551234567', message: 'Hi' });
+    assert.equal(failed.confirmed, false);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error || '', /not sent/i);
+
+    mode = 'busy_409';
+    const busy = await sendWhatsAppMessage('user_1', { message: 'Hi' });
+    assert.equal(busy.confirmed, false);
+    assert.equal(busy.status, 'failed');
+    assert.match(busy.error || '', /still finishing/i);
+  } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
