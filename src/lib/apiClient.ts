@@ -94,6 +94,17 @@ export async function fetchWhatsAppStatus(token: string): Promise<WhatsAppLiveSt
   return apiRequest('/api/whatsapp/status', token);
 }
 
+export async function fetchWhatsAppQr(token: string): Promise<{
+  available: boolean;
+  status: WhatsAppLiveState['status'];
+  qrCodeDataUrl: string | null;
+  qrExpiresAt: string | null;
+  message: string;
+  error: string | null;
+}> {
+  return apiRequest('/api/whatsapp/qr', token);
+}
+
 export async function connectWhatsAppApi(token: string): Promise<WhatsAppLiveState> {
   return apiRequest('/api/whatsapp/connect', token, { method: 'POST', body: {} });
 }

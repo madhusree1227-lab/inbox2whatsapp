@@ -53,6 +53,7 @@ import {
   disconnectWhatsAppApi,
   fetchHealth,
   fetchWhatsAppStatus,
+  fetchWhatsAppQr,
   sendTestWhatsAppApi,
   sendWhatsAppMessageApi,
   syncGmailInbox,
@@ -71,7 +72,7 @@ import { DashboardView } from './components/DashboardView';
 import { EmailsView } from './components/EmailsView';
 import { NotificationsView } from './components/NotificationsView';
 import { AnalyticsView } from './components/AnalyticsView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsView, type WhatsAppTestResult } from './components/SettingsView';
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -108,6 +109,7 @@ export default function App() {
   const [lastSyncStats, setLastSyncStats] = useState<GmailSyncStats | null>(null);
   const [whatsappBusy, setWhatsappBusy] = useState(false);
   const [testingWhatsApp, setTestingWhatsApp] = useState(false);
+  const [lastTestResult, setLastTestResult] = useState<WhatsAppTestResult | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [reanalyzingId, setReanalyzingId] = useState<string | null>(null);
   const [sendingAlertId, setSendingAlertId] = useState<string | null>(null);
@@ -158,6 +160,7 @@ export default function App() {
         setReturningUserEmail(null);
         setNeedsAuth(false);
         setIsCheckingAuth(false);
+        void hydrateUserData(signedInUser, token).catch(() => {});
       },
       (existingUser) => {
         setUser(existingUser);
@@ -168,7 +171,7 @@ export default function App() {
       }
     );
     return unsubscribe;
-  }, []);
+  }, [hydrateUserData]);
 
   const handleSignIn = useCallback(async () => {
     setIsSigningIn(true);
@@ -199,6 +202,7 @@ export default function App() {
     setNotifications([]);
     setGmailMeta(null);
     setWhatsAppState(null);
+    setLastTestResult(null);
     setSelectedEmail(null);
     setSettings(null);
     setActiveView('dashboard');
@@ -503,12 +507,42 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [settings?.syncPreferences.autoSyncEnabled, settings?.syncPreferences.intervalMinutes, accessToken, user, handleSyncNow]);
 
+  // Fetch fresh WhatsApp status (and QR if waiting) whenever Settings opens
+  const loadLiveWhatsAppWithQr = useCallback(async (token: string) => {
+    const next = await fetchWhatsAppStatus(token);
+    if (next.status === 'qr_ready' && !next.qrCodeDataUrl) {
+      const qrResp = await fetchWhatsAppQr(token).catch(() => null);
+      if (qrResp?.qrCodeDataUrl) {
+        return {
+          ...next,
+          qrCodeDataUrl: qrResp.qrCodeDataUrl,
+          qrExpiresAt: qrResp.qrExpiresAt || next.qrExpiresAt,
+          message: qrResp.message || next.message,
+        };
+      }
+    }
+    return next;
+  }, []);
+
+  useEffect(() => {
+    if (!accessToken || activeView !== 'settings') return;
+    let cancelled = false;
+    loadLiveWhatsAppWithQr(accessToken)
+      .then((next) => {
+        if (!cancelled) setWhatsAppState(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, activeView, loadLiveWhatsAppWithQr]);
+
   // Poll WhatsApp status gently only while waiting for QR scan / connecting
   useEffect(() => {
     if (!accessToken || !user) return;
     if (whatsappState?.status !== 'qr_ready' && whatsappState?.status !== 'connecting') return;
     const timer = window.setInterval(() => {
-      fetchWhatsAppStatus(accessToken)
+      loadLiveWhatsAppWithQr(accessToken)
         .then((next) => {
           setWhatsAppState(next);
           if (next.status === 'connected') {
@@ -527,7 +561,7 @@ export default function App() {
         .catch(() => {});
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [whatsappState?.status, accessToken, user, showToast]);
+  }, [whatsappState?.status, accessToken, user, loadLiveWhatsAppWithQr, showToast]);
 
   const handleOverrideClassification = async (email: EmailRecord, next: EmailClassification) => {
     if (!user || !settings) return;
@@ -693,7 +727,7 @@ export default function App() {
     if (!accessToken) return;
     setWhatsappBusy(true);
     try {
-      const next = await fetchWhatsAppStatus(accessToken);
+      const next = await loadLiveWhatsAppWithQr(accessToken);
       setWhatsAppState(next);
     } catch (err) {
       if (err instanceof ApiAuthError) {
@@ -712,6 +746,7 @@ export default function App() {
     try {
       const next = await disconnectWhatsAppApi(accessToken, logout);
       setWhatsAppState(next);
+      setLastTestResult(null);
       await saveWhatsAppSessionMeta({
         userId: user.uid,
         connectionStatus: 'disconnected',
@@ -736,11 +771,13 @@ export default function App() {
   const handleTestWhatsApp = async () => {
     if (!accessToken) return;
     setTestingWhatsApp(true);
+    setLastTestResult(null);
     try {
       const result = await sendTestWhatsAppApi(
         accessToken,
         settings?.notificationPreferences.recipientPhone
       );
+      setLastTestResult(result);
       if (result.confirmed) {
         showToast(
           'success',
@@ -1030,6 +1067,7 @@ export default function App() {
                 settings={activeSettings}
                 gmailMeta={gmailMeta}
                 whatsappState={whatsappState}
+                lastTestResult={lastTestResult}
                 syncing={syncing}
                 whatsappBusy={whatsappBusy}
                 testingWhatsApp={testingWhatsApp}

@@ -18,10 +18,20 @@ import type {
 } from '../types/app';
 import { ConfirmDialog } from './ConfirmDialog';
 
+export interface WhatsAppTestResult {
+  confirmed: boolean;
+  status: 'sent' | 'failed' | 'unknown';
+  messageId?: string;
+  recipient?: string;
+  sentAt?: string;
+  error?: string;
+}
+
 interface SettingsViewProps {
   settings: UserSettings;
   gmailMeta: GmailConnectionMeta | null;
   whatsappState: WhatsAppLiveState | null;
+  lastTestResult: WhatsAppTestResult | null;
   syncing: boolean;
   whatsappBusy: boolean;
   testingWhatsApp: boolean;
@@ -41,6 +51,7 @@ export function SettingsView({
   settings,
   gmailMeta,
   whatsappState,
+  lastTestResult,
   syncing,
   whatsappBusy,
   testingWhatsApp,
@@ -120,9 +131,9 @@ export function SettingsView({
             {whatsappState?.status === 'connected'
               ? 'Connected'
               : whatsappState?.status === 'qr_ready'
-              ? 'Scan QR Code'
+              ? 'Waiting for QR'
               : whatsappState?.status === 'connecting'
-              ? 'Connecting...'
+              ? 'Connecting'
               : whatsappState?.status === 'error'
               ? 'Error'
               : whatsappState?.status === 'service_unconfigured'
@@ -196,11 +207,16 @@ export function SettingsView({
           </div>
         )}
 
-        {/* Connecting Feedback */}
-        {whatsappState?.status === 'connecting' && !whatsappState.qrCodeDataUrl && (
+        {/* Connecting / QR pending feedback */}
+        {(whatsappState?.status === 'connecting' || (whatsappState?.status === 'qr_ready' && !whatsappState.qrCodeDataUrl)) && (
           <div className="p-3.5 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-xs text-[#4C1D95] flex items-center gap-2.5">
             <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
-            <span>{whatsappState.message || 'Starting WhatsApp Web browser session... This can take 10–20 seconds.'}</span>
+            <span>
+              {whatsappState.message ||
+                (whatsappState.status === 'qr_ready'
+                  ? 'Waiting for QR image from the WhatsApp worker...'
+                  : 'Starting WhatsApp Web browser session... This can take 10–20 seconds.')}
+            </span>
           </div>
         )}
 
@@ -208,6 +224,43 @@ export function SettingsView({
           <div className="p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] space-y-1.5">
             <p className="font-semibold">WhatsApp connection error</p>
             <p className="break-words leading-relaxed">{whatsappState.error}</p>
+          </div>
+        )}
+
+        {/* Inline test-message delivery confirmation (shows messageId only when confirmed) */}
+        {lastTestResult && (
+          <div
+            className={`p-3.5 rounded-lg border text-xs space-y-1 ${
+              lastTestResult.confirmed
+                ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+                : lastTestResult.status === 'unknown'
+                ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#78350F]'
+                : 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+            }`}
+          >
+            <p className="font-semibold">
+              {lastTestResult.confirmed
+                ? 'Test message delivery confirmed'
+                : lastTestResult.status === 'unknown'
+                ? 'Test message delivery status unknown'
+                : 'Test message not sent'}
+            </p>
+            {lastTestResult.confirmed ? (
+              <div className="space-y-0.5 tabular-nums">
+                {lastTestResult.messageId && (
+                  <p className="font-mono break-all">Message ID: {lastTestResult.messageId}</p>
+                )}
+                {lastTestResult.recipient && <p>Recipient: +{lastTestResult.recipient}</p>}
+                {lastTestResult.sentAt && <p>Confirmed at: {new Date(lastTestResult.sentAt).toLocaleString()}</p>}
+              </div>
+            ) : (
+              <p className="break-words leading-relaxed">
+                {lastTestResult.error ||
+                  (lastTestResult.status === 'unknown'
+                    ? 'Check your WhatsApp chat before retrying to avoid duplicate messages.'
+                    : 'Delivery failed before confirmation.')}
+              </p>
+            )}
           </div>
         )}
 
@@ -225,7 +278,7 @@ export function SettingsView({
             type="button"
             onClick={onRefreshWhatsApp}
             disabled={whatsappBusy}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-60"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${whatsappBusy ? 'animate-spin' : ''}`} />
             Refresh Status / QR
@@ -233,11 +286,16 @@ export function SettingsView({
           <button
             type="button"
             onClick={onTestWhatsApp}
-            disabled={testingWhatsApp}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap"
+            disabled={testingWhatsApp || whatsappState?.status !== 'connected'}
+            title={whatsappState?.status !== 'connected' ? 'Connect WhatsApp first to send a test message' : undefined}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-50"
           >
-            <Send className="w-3.5 h-3.5 text-[#6D28D9]" />
-            Test WhatsApp Message
+            {testingWhatsApp ? (
+              <RefreshCw className="w-3.5 h-3.5 text-[#6D28D9] animate-spin" />
+            ) : (
+              <Send className="w-3.5 h-3.5 text-[#6D28D9]" />
+            )}
+            {testingWhatsApp ? 'Sending Test...' : 'Test WhatsApp Message'}
           </button>
           {whatsappState?.status === 'connected' && (
             <>
