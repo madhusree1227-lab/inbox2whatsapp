@@ -33,7 +33,7 @@ interface AuthenticatedRequest extends Request {
 }
 
 const app = express();
-const PORT = Number(process.env.APP_PORT || 3000);
+const PORT = Number(process.env.PORT || process.env.APP_PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 // Trust reverse proxy headers in Cloud Run / AI Studio preview environments
