@@ -1,4 +1,9 @@
-import type { AlertPriority, CriticalSoundPreset, SoundPreset } from '../types/app';
+import type {
+  AlertPriority,
+  CriticalSoundPreset,
+  NotificationPreferences,
+  SoundPreset,
+} from '../types/app';
 
 let audioContext: AudioContext | null = null;
 let audioUnlocked = false;
@@ -24,14 +29,35 @@ export async function unlockNotificationAudio(): Promise<boolean> {
   const ctx = getAudioContext();
   if (!ctx) return false;
   try {
-    if (ctx.state === 'suspended') {
+    if (ctx.state !== 'running') {
       await ctx.resume();
     }
     audioUnlocked = ctx.state === 'running';
     return audioUnlocked;
   } catch {
+    audioUnlocked = false;
     return false;
   }
+}
+
+export function resolveSoundConfigForPriority(
+  priority: AlertPriority,
+  prefs: Pick<NotificationPreferences, 'soundPreset' | 'criticalSoundPreset'>
+): { preset: SoundPreset | CriticalSoundPreset; isCritical: boolean } {
+  const isCritical = priority === 'CRITICAL';
+  return {
+    preset: isCritical ? prefs.criticalSoundPreset : prefs.soundPreset,
+    isCritical,
+  };
+}
+
+export function shouldPlayWhatsAppAlertSound(options: {
+  confirmed: boolean;
+  soundEnabled: boolean;
+  isSpam?: boolean;
+}): boolean {
+  if (options.isSpam) return false;
+  return Boolean(options.confirmed && options.soundEnabled);
 }
 
 function playTone(
@@ -124,7 +150,7 @@ export async function playPresetSound(
 }
 
 /**
- * Plays the appropriate notification sound once per Gmail message ID.
+ * Plays the appropriate notification sound once per Gmail message ID (unless forceReplay is true).
  * Returns false if sound is disabled, blocked by autoplay, or already played for this email.
  */
 export async function playEmailAlertSound(options: {
@@ -133,15 +159,16 @@ export async function playEmailAlertSound(options: {
   soundEnabled: boolean;
   soundPreset: SoundPreset;
   criticalSoundPreset: CriticalSoundPreset;
+  forceReplay?: boolean;
 }): Promise<boolean> {
   if (!options.soundEnabled) return false;
-  if (playedMessageIds.has(options.gmailMessageId)) return false;
+  if (!options.forceReplay && playedMessageIds.has(options.gmailMessageId)) return false;
 
-  const isCritical = options.priority === 'CRITICAL';
-  const played = await playPresetSound(
-    isCritical ? options.criticalSoundPreset : options.soundPreset,
-    isCritical
-  );
+  const { preset, isCritical } = resolveSoundConfigForPriority(options.priority, {
+    soundPreset: options.soundPreset,
+    criticalSoundPreset: options.criticalSoundPreset,
+  });
+  const played = await playPresetSound(preset, isCritical);
   if (played) {
     if (playedMessageIds.size > 500) {
       playedMessageIds.clear();

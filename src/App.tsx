@@ -97,6 +97,7 @@ import {
 import {
   playEmailAlertSound,
   playPresetSound,
+  shouldPlayWhatsAppAlertSound,
   unlockNotificationAudio,
 } from './utils/notificationSound';
 import { redactSensitiveSnippets } from './utils/emailParser';
@@ -226,16 +227,25 @@ export default function App() {
     setAuthNotice(message);
   }, []);
 
-  // Unlock Web Audio after the user's first interaction to respect browser autoplay rules
+  // Unlock Web Audio after a user interaction to respect browser autoplay rules
   useEffect(() => {
-    const unlock = () => {
-      void unlockNotificationAudio();
-    };
-    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
-    window.addEventListener('keydown', unlock, { once: true, passive: true });
-    return () => {
+    let active = true;
+    const detach = () => {
       window.removeEventListener('pointerdown', unlock);
       window.removeEventListener('keydown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
+    const unlock = () => {
+      void unlockNotificationAudio().then((ok) => {
+        if (ok && active) detach();
+      });
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
+    return () => {
+      active = false;
+      detach();
     };
   }, []);
 
@@ -546,6 +556,23 @@ export default function App() {
         return [finalRecord, ...filtered];
       });
 
+      if (
+        shouldPlayWhatsAppAlertSound({
+          confirmed: sendResult.confirmed,
+          soundEnabled: activeSettings.notificationPreferences.soundEnabled,
+          isSpam: email.isSpam,
+        })
+      ) {
+        void playEmailAlertSound({
+          gmailMessageId: email.gmailMessageId,
+          priority,
+          soundEnabled: true,
+          soundPreset: activeSettings.notificationPreferences.soundPreset,
+          criticalSoundPreset: activeSettings.notificationPreferences.criticalSoundPreset,
+          forceReplay: forceSend,
+        });
+      }
+
       if (forceSend) {
         if (sendResult.confirmed) {
           showToast('success', 'WhatsApp alert confirmed sent.');
@@ -680,6 +707,7 @@ export default function App() {
 
   const handleSyncNow = useCallback(async (force = false) => {
     if (!user || !accessToken || syncing) return;
+    void unlockNotificationAudio();
     setSyncing(true);
     try {
       const activeSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
@@ -1033,6 +1061,7 @@ export default function App() {
 
   const handleManualWhatsAppAlert = async (email: EmailRecord) => {
     if (!user || !accessToken || !settings) return;
+    void unlockNotificationAudio();
     setSendingAlertId(email.emailId);
     try {
       await dispatchEmailNotification(email, user, accessToken, settings, true);
@@ -1049,6 +1078,7 @@ export default function App() {
 
   const handleRetryNotification = async (notif: NotificationRecord) => {
     if (!accessToken) return;
+    void unlockNotificationAudio();
     setRetryingId(notif.notificationId);
     try {
       const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
@@ -1076,6 +1106,22 @@ export default function App() {
       setNotifications((prev) =>
         prev.map((n) => (n.notificationId === notif.notificationId ? updated : n))
       );
+      const activePrefs = (settings || DEFAULT_USER_SETTINGS(notif.userId)).notificationPreferences;
+      if (
+        shouldPlayWhatsAppAlertSound({
+          confirmed: result.confirmed,
+          soundEnabled: activePrefs.soundEnabled,
+        })
+      ) {
+        void playEmailAlertSound({
+          gmailMessageId: notif.gmailMessageId,
+          priority: notif.priority,
+          soundEnabled: true,
+          soundPreset: activePrefs.soundPreset,
+          criticalSoundPreset: activePrefs.criticalSoundPreset,
+          forceReplay: true,
+        });
+      }
       showToast(result.confirmed ? 'success' : 'error', result.confirmed ? 'Retry confirmed sent.' : result.error || 'Retry failed.');
       if (!result.confirmed && /restarting|not connected|disconnected/i.test(result.error || '')) {
         loadLiveWhatsAppWithQr(accessToken)
@@ -1173,6 +1219,7 @@ export default function App() {
 
   const handleTestWhatsApp = async () => {
     if (!accessToken) return;
+    void unlockNotificationAudio();
     const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
     if (live) setWhatsAppState(live);
     if (live?.status !== 'connected') {
@@ -1191,6 +1238,15 @@ export default function App() {
       );
       setLastTestResult(result);
       if (result.confirmed) {
+        const activePrefs = (settings || DEFAULT_USER_SETTINGS(user?.uid || '')).notificationPreferences;
+        if (
+          shouldPlayWhatsAppAlertSound({
+            confirmed: true,
+            soundEnabled: activePrefs.soundEnabled,
+          })
+        ) {
+          void playPresetSound(activePrefs.soundPreset, false);
+        }
         showToast(
           'success',
           result.messageId

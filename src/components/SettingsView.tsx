@@ -119,6 +119,8 @@ export function SettingsView({
     }
   };
 
+  const hasUnsavedChanges = JSON.stringify(draft) !== JSON.stringify(settings);
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -128,15 +130,20 @@ export function SettingsView({
             Configure Gmail synchronization, personal WhatsApp Web QR linking, AI rules, and privacy.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onSaveSettings(draft)}
-          disabled={savingSettings}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
-        >
-          <Save className="w-4 h-4" />
-          {savingSettings ? 'Saving...' : 'Save Preferences'}
-        </button>
+        <div className="flex items-center gap-3">
+          {hasUnsavedChanges && (
+            <span className="text-xs font-medium text-[#B45309]">Unsaved changes</span>
+          )}
+          <button
+            type="button"
+            onClick={() => onSaveSettings(draft)}
+            disabled={savingSettings}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+          >
+            <Save className="w-4 h-4" />
+            {savingSettings ? 'Saving...' : 'Save Preferences'}
+          </button>
+        </div>
       </div>
 
       {/* Section 1: Personal WhatsApp Web QR Linking */}
@@ -897,6 +904,9 @@ export function SettingsView({
               }
               className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm"
             />
+            <p className="text-[11px] text-[#64748B] mt-1 leading-snug">
+              WhatsApp mutes phone chimes for self-chat (&ldquo;Message Yourself&rdquo;). Enter a separate WhatsApp number for phone ring alerts, or use browser sound &amp; push alerts above.
+            </p>
           </div>
           <div>
             <label htmlFor="qh-start" className="block text-xs text-[#64748B] mb-1">
