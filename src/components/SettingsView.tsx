@@ -13,6 +13,7 @@ import {
   Volume2,
   BellRing,
   BellOff,
+  ExternalLink,
 } from 'lucide-react';
 import type {
   CriticalSoundPreset,
@@ -58,9 +59,11 @@ interface SettingsViewProps {
   pushConfigured: boolean;
   pushBusy: boolean;
   pushSubscribed: boolean;
+  pushError?: string | null;
   testingPush: boolean;
   onEnablePush: () => void;
   onDisablePush: () => void;
+  onRefreshPushStatus: () => void;
   onTestPush: () => void;
   onTestSound: (preset: SoundPreset | CriticalSoundPreset, isCritical: boolean) => void;
   onDeleteAllData: () => Promise<void>;
@@ -87,9 +90,11 @@ export function SettingsView({
   pushConfigured,
   pushBusy,
   pushSubscribed,
+  pushError,
   testingPush,
   onEnablePush,
   onDisablePush,
+  onRefreshPushStatus,
   onTestPush,
   onTestSound,
   onDeleteAllData,
@@ -557,20 +562,30 @@ export function SettingsView({
             className={`text-xs font-semibold ${
               pushSubscribed && pushCapabilities.permission === 'granted'
                 ? 'text-[#15803D]'
-                : pushCapabilities.permission === 'denied'
-                  ? 'text-[#DC2626]'
-                  : 'text-[#64748B]'
+                : pushCapabilities.permission === 'granted'
+                  ? 'text-[#15803D]'
+                  : pushCapabilities.isInIframe && pushCapabilities.permission === 'denied'
+                    ? 'text-[#B45309]'
+                    : pushCapabilities.permission === 'denied'
+                      ? 'text-[#DC2626]'
+                      : 'text-[#64748B]'
             }`}
           >
             {pushSubscribed && pushCapabilities.permission === 'granted'
               ? 'Push Active'
-              : pushCapabilities.permission === 'denied'
-                ? 'Permission Blocked'
-                : pushCapabilities.requiresIOSInstall
-                  ? 'Install on iPhone Required'
-                  : !pushCapabilities.supported
-                    ? 'Not Supported'
-                    : 'Not Enabled'}
+              : pushCapabilities.permission === 'granted'
+                ? pushConfigured
+                  ? 'Permission Granted'
+                  : 'Browser Alerts Active'
+                : pushCapabilities.isInIframe && pushCapabilities.permission === 'denied'
+                  ? 'Preview Frame Blocked'
+                  : pushCapabilities.permission === 'denied'
+                    ? 'Permission Blocked'
+                    : pushCapabilities.requiresIOSInstall
+                      ? 'Install on iPhone Required'
+                      : !pushCapabilities.supported
+                        ? 'Not Supported'
+                        : 'Not Enabled'}
           </span>
         </div>
 
@@ -587,6 +602,40 @@ export function SettingsView({
                 <BellOff className="w-4 h-4" />
                 {pushBusy ? 'Disabling...' : 'Disable Push Notifications'}
               </button>
+            ) : pushCapabilities.permission === 'granted' && !pushConfigured ? (
+              <span className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] text-xs font-semibold text-[#15803D] whitespace-nowrap">
+                <BellRing className="w-4 h-4" />
+                Browser Notifications Allowed
+              </span>
+            ) : pushCapabilities.permission === 'denied' && pushCapabilities.isInIframe ? (
+              <a
+                href={typeof window !== 'undefined' ? window.location.href : '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Open in New Tab to Enable
+              </a>
+            ) : pushCapabilities.permission === 'denied' ? (
+              <>
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] text-xs font-medium text-[#991B1B] whitespace-nowrap opacity-80 cursor-not-allowed"
+                >
+                  <BellOff className="w-4 h-4" />
+                  Blocked in Browser
+                </button>
+                <button
+                  type="button"
+                  onClick={onRefreshPushStatus}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] bg-white text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#6D28D9]" />
+                  Re-check Permission
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -601,13 +650,11 @@ export function SettingsView({
             <button
               type="button"
               onClick={onTestPush}
-              disabled={testingPush || !pushSubscribed || !pushConfigured}
+              disabled={testingPush || pushCapabilities.permission !== 'granted'}
               title={
-                !pushConfigured
-                  ? 'Set VAPID keys on the server first'
-                  : !pushSubscribed
-                    ? 'Enable notifications first'
-                    : undefined
+                pushCapabilities.permission !== 'granted'
+                  ? 'Allow browser notifications first'
+                  : undefined
               }
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] bg-white text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-50"
             >
@@ -617,9 +664,14 @@ export function SettingsView({
             <PWAInstallButton />
           </div>
 
-          {pushCapabilities.permission === 'denied' && (
+          {pushCapabilities.permission === 'denied' && pushCapabilities.isInIframe && (
+            <p className="text-xs text-[#78350F] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg p-2.5 leading-relaxed">
+              Browser notification permissions cannot be changed inside an embedded preview frame. Click <strong>Open in New Tab to Enable</strong> above (or open your deployed site directly) to grant OS push permission. In-app banners and alert sounds still work right here.
+            </p>
+          )}
+          {pushCapabilities.permission === 'denied' && !pushCapabilities.isInIframe && (
             <p className="text-xs text-[#991B1B] leading-relaxed">
-              Notifications are blocked by your browser. Click the site settings/lock icon in your address bar, change Notifications to <strong>Allow</strong>, and refresh.
+              Notifications are blocked by your browser for this site. Click the site settings/lock icon in your address bar, change <strong>Notifications</strong> to <strong>Allow</strong>, then click <strong>Re-check Permission</strong> (or refresh).
             </p>
           )}
           {pushCapabilities.requiresIOSInstall && (
@@ -627,9 +679,14 @@ export function SettingsView({
               On iPhone or iPad, tap <strong>Share → Add to Home Screen</strong> in Safari, then open the installed app to enable Web Push notifications.
             </p>
           )}
+          {pushError && (
+            <p className="text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg p-2.5 leading-relaxed">
+              {pushError}
+            </p>
+          )}
           {!pushConfigured && (
             <p className="text-xs text-[#78350F] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg p-2.5 leading-relaxed">
-              Server VAPID keys are not configured yet. In-app alert banners, unread badges, and sounds work now; set <code className="font-mono">VAPID_PUBLIC_KEY</code>, <code className="font-mono">VAPID_PRIVATE_KEY</code>, and <code className="font-mono">VAPID_SUBJECT</code> in server secrets to activate background Web Push delivery.
+              Server VAPID keys are not configured yet. In-app alert banners, sounds, and foreground browser alerts work when permitted; set <code className="font-mono">VAPID_PUBLIC_KEY</code>, <code className="font-mono">VAPID_PRIVATE_KEY</code>, and <code className="font-mono">VAPID_SUBJECT</code> in server secrets to activate background Web Push delivery when the app is closed.
             </p>
           )}
         </div>

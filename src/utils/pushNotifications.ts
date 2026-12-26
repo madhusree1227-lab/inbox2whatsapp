@@ -171,6 +171,7 @@ export interface BrowserPushCapabilities {
   supported: boolean;
   isIOS: boolean;
   isStandalone: boolean;
+  isInIframe: boolean;
   requiresIOSInstall: boolean;
   permission: NotificationPermission | 'unsupported';
 }
@@ -181,6 +182,7 @@ export function detectBrowserPushCapabilities(): BrowserPushCapabilities {
       supported: false,
       isIOS: false,
       isStandalone: false,
+      isInIframe: false,
       requiresIOSInstall: false,
       permission: 'unsupported',
     };
@@ -190,17 +192,49 @@ export function detectBrowserPushCapabilities(): BrowserPushCapabilities {
   const isStandalone =
     window.matchMedia?.('(display-mode: standalone)').matches ||
     (navigator as unknown as { standalone?: boolean }).standalone === true;
+  let isInIframe = false;
+  try {
+    isInIframe = window.self !== window.top;
+  } catch {
+    isInIframe = true;
+  }
   const hasApis =
     'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window;
   const requiresIOSInstall = isIOS && !isStandalone;
   const permission: NotificationPermission | 'unsupported' =
-    'Notification' in window ? Notification.permission : 'unsupported';
+    'Notification' in window ? window.Notification.permission : 'unsupported';
 
   return {
     supported: hasApis && !requiresIOSInstall,
     isIOS,
     isStandalone,
+    isInIframe,
     requiresIOSInstall,
     permission,
   };
+}
+
+export function formatPushSubscriptionError(err: unknown, context: 'sw' | 'subscribe' | 'api'): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const name = err instanceof Error ? err.name : '';
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('timed out') || name === 'TimeoutError') {
+    return context === 'sw'
+      ? 'Service worker activation took longer than expected. Reload the page and click Enable Notifications again.'
+      : 'Browser push service registration timed out. Check your internet connection or Edge/Chrome push settings and try again.';
+  }
+  if (name === 'NotAllowedError' || lower.includes('permission denied')) {
+    return 'Notification permission is blocked by your browser. Allow notifications in site settings and try again.';
+  }
+  if (name === 'InvalidStateError' || lower.includes('applicationserverkey') || lower.includes('different application server key')) {
+    return 'An outdated browser push subscription conflicted with the server key. Click Enable Notifications again to refresh it.';
+  }
+  if (name === 'AbortError' || lower.includes('push service error') || lower.includes('registration failed')) {
+    return 'The browser push service (Edge WNS / Chrome FCM) could not register this device. Check that push messaging is enabled in browser privacy settings and you are not in InPrivate/Incognito mode.';
+  }
+  if (context === 'sw') {
+    return raw ? `Service worker initialization failed: ${raw}` : 'Service worker could not be registered for push notifications.';
+  }
+  return raw || 'Could not initialize browser push notifications.';
 }

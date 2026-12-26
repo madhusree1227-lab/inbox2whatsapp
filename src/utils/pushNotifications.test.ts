@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   buildAlertId,
   buildSubscriptionId,
+  detectBrowserPushCapabilities,
   evaluateAlertPriority,
   formatPushNotificationPayload,
+  formatPushSubscriptionError,
   isValidPushEndpointUrl,
   urlBase64ToUint8Array,
 } from './pushNotifications';
@@ -87,4 +89,57 @@ test('isValidPushEndpointUrl accepts HTTPS push services and rejects insecure/in
 test('urlBase64ToUint8Array decodes URL-safe base64 keys cleanly', () => {
   const bytes = urlBase64ToUint8Array('AQID-_8');
   assert.deepEqual(Array.from(bytes), [1, 2, 3, 251, 255]);
+});
+
+test('detectBrowserPushCapabilities reports safe defaults in Node and detects iframe context', () => {
+  const nodeCaps = detectBrowserPushCapabilities();
+  assert.equal(nodeCaps.supported, false);
+  assert.equal(nodeCaps.isInIframe, false);
+  assert.equal(nodeCaps.permission, 'unsupported');
+
+  const prevWindow = globalThis.window;
+  const prevNavigator = globalThis.navigator;
+  try {
+    const fakeWin: Record<string, unknown> = {
+      self: {},
+      top: {},
+      Notification: { permission: 'denied' },
+      PushManager: function PushManager() {},
+      matchMedia: () => ({ matches: false }),
+    };
+    Object.defineProperty(globalThis, 'window', { value: fakeWin, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'Mozilla/5.0 Chrome/130.0', serviceWorker: {} },
+      configurable: true,
+    });
+    const iframeCaps = detectBrowserPushCapabilities();
+    assert.equal(iframeCaps.isInIframe, true);
+    assert.equal(iframeCaps.permission, 'denied');
+    assert.equal(iframeCaps.supported, true);
+
+    fakeWin.top = fakeWin.self;
+    fakeWin.Notification = { permission: 'granted' };
+    const topCaps = detectBrowserPushCapabilities();
+    assert.equal(topCaps.isInIframe, false);
+    assert.equal(topCaps.permission, 'granted');
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+    if (prevNavigator === undefined) delete (globalThis as Record<string, unknown>).navigator;
+    else Object.defineProperty(globalThis, 'navigator', { value: prevNavigator, configurable: true });
+  }
+});
+
+test('formatPushSubscriptionError produces clear messages for timeouts, key conflicts, and Edge/Chrome push service errors', () => {
+  const timeoutErr = new Error('Service worker activation timed out after 15s.');
+  timeoutErr.name = 'TimeoutError';
+  assert.match(formatPushSubscriptionError(timeoutErr, 'sw'), /Service worker activation took longer/);
+
+  const keyErr = new Error('A subscription with a different applicationServerKey already exists.');
+  keyErr.name = 'InvalidStateError';
+  assert.match(formatPushSubscriptionError(keyErr, 'subscribe'), /outdated browser push subscription/);
+
+  const abortErr = new Error('Registration failed - push service error');
+  abortErr.name = 'AbortError';
+  assert.match(formatPushSubscriptionError(abortErr, 'subscribe'), /Edge WNS \/ Chrome FCM/);
 });

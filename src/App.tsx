@@ -77,6 +77,7 @@ import {
   enableBrowserPushNotifications,
   getActiveBrowserPushSubscription,
   registerNotificationServiceWorker,
+  showForegroundBrowserNotification,
 } from './lib/pushClient';
 import {
   buildEmailDocId,
@@ -145,6 +146,7 @@ export default function App() {
   );
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
   const [testingPush, setTestingPush] = useState(false);
   const [selectedEmail, setSelectedEmail] = useState<EmailRecord | null>(null);
   const [pendingOpenEmailId, setPendingOpenEmailId] = useState<string | null>(() => {
@@ -249,37 +251,72 @@ export default function App() {
     };
     void refreshCaps();
 
+    const handleFocus = () => {
+      if (active) {
+        setPushCaps(detectBrowserPushCapabilities());
+        void getActiveBrowserPushSubscription().then((sub) => {
+          if (active) setPushSubscribed(Boolean(sub));
+        });
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+
+    let permissionStatus: PermissionStatus | null = null;
+    if ('permissions' in navigator && typeof navigator.permissions?.query === 'function') {
+      void navigator.permissions
+        .query({ name: 'notifications' as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          permissionStatus = status;
+          status.onchange = () => {
+            if (active) {
+              setPushCaps(detectBrowserPushCapabilities());
+              void getActiveBrowserPushSubscription().then((sub) => {
+                if (active) setPushSubscribed(Boolean(sub));
+              });
+            }
+          };
+        })
+        .catch(() => {});
+    }
+
     const handleSwMessage = (event: MessageEvent) => {
       const msg = event.data as
         | {
             type?: string;
             emailId?: string;
             gmailMessageId?: string;
-            sender?: string;
-            subject?: string;
-            preview?: string;
-            priority?: 'CRITICAL' | 'IMPORTANT' | 'NORMAL';
-            receivedAt?: string;
+            payload?: {
+              emailId?: string;
+              gmailMessageId?: string;
+              sender?: string;
+              subject?: string;
+              preview?: string;
+              priority?: 'CRITICAL' | 'IMPORTANT' | 'NORMAL';
+              receivedAt?: string;
+            };
           }
         | undefined;
       if (!msg?.type) return;
 
       if (msg.type === 'INBOX2WA_OPEN_EMAIL' && (msg.emailId || msg.gmailMessageId)) {
         setPendingOpenEmailId(msg.emailId || msg.gmailMessageId || null);
-      } else if (msg.type === 'INBOX2WA_PUSH_RECEIVED' && msg.gmailMessageId) {
-        const exists = alertsRef.current.some((a) => a.gmailMessageId === msg.gmailMessageId);
+      } else if (msg.type === 'INBOX2WA_PUSH_RECEIVED') {
+        const data = msg.payload;
+        if (!data?.gmailMessageId) return;
+        const exists = alertsRef.current.some((a) => a.gmailMessageId === data.gmailMessageId);
         if (!exists) {
           const incoming: InAppAlertRecord = {
-            alertId: `push_${msg.gmailMessageId}`.slice(0, 128),
+            alertId: `push_${data.gmailMessageId}`.slice(0, 128),
             userId: '',
-            emailId: msg.emailId || '',
-            gmailMessageId: msg.gmailMessageId,
-            sender: msg.sender || 'New Email',
+            emailId: data.emailId || '',
+            gmailMessageId: data.gmailMessageId,
+            sender: data.sender || 'New Email',
             senderEmail: '',
-            subject: msg.subject || '(No subject)',
-            priority: msg.priority || 'IMPORTANT',
-            preview: msg.preview || '',
-            receivedAt: msg.receivedAt || new Date().toISOString(),
+            subject: data.subject || '(No subject)',
+            priority: data.priority || 'IMPORTANT',
+            preview: data.preview || '',
+            receivedAt: data.receivedAt || new Date().toISOString(),
             read: false,
             pushStatus: 'sent',
           };
@@ -296,6 +333,8 @@ export default function App() {
     }
     return () => {
       active = false;
+      window.removeEventListener('focus', handleFocus);
+      if (permissionStatus) permissionStatus.onchange = null;
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
@@ -581,15 +620,15 @@ export default function App() {
       });
       pushBanner(baseAlert);
 
-      // Web Push delivery (server-side VAPID; never exposes private keys)
+      // Web Push delivery (server-side VAPID; never exposes private keys) + foreground OS fallback
       let pushStatus: InAppAlertRecord['pushStatus'] = 'skipped';
       const currentCaps = detectBrowserPushCapabilities();
       if (activeSettings.notificationPreferences.pushEnabled) {
-        if (!health?.pushConfigured) {
-          pushStatus = 'unconfigured';
-        } else if (pushSubsRef.current.length === 0 && (!pushSubscribed || currentCaps.permission !== 'granted')) {
-          pushStatus = 'no_subscription';
-        } else {
+        const canServerPush =
+          Boolean(health?.pushConfigured) &&
+          (pushSubsRef.current.length > 0 || (pushSubscribed && currentCaps.permission === 'granted'));
+
+        if (canServerPush) {
           try {
             const pushResult = await dispatchPushAlertApi(token, {
               emailId: email.emailId,
@@ -609,6 +648,18 @@ export default function App() {
             if (err instanceof ApiAuthError) throw err;
             pushStatus = 'failed';
           }
+        } else {
+          pushStatus = !health?.pushConfigured ? 'unconfigured' : 'no_subscription';
+        }
+
+        if (currentCaps.permission === 'granted' && pushStatus !== 'sent') {
+          const shown = await showForegroundBrowserNotification({
+            title: `${evaluation.priority === 'CRITICAL' ? 'CRITICAL' : evaluation.priority === 'IMPORTANT' ? 'Important' : 'New Email'}: ${baseAlert.subject}`,
+            body: [`From: ${baseAlert.sender}`, preview].filter(Boolean).join('\n'),
+            tag: `inbox2wa-${email.gmailMessageId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`,
+            url: `/?openEmail=${encodeURIComponent(email.emailId)}`,
+          });
+          if (shown) pushStatus = 'sent';
         }
       }
 
@@ -1186,12 +1237,14 @@ export default function App() {
   const handleEnablePush = async () => {
     if (!user || !accessToken) return;
     setPushBusy(true);
+    setPushError(null);
     try {
       await unlockNotificationAudio();
       const result = await enableBrowserPushNotifications(user.uid, accessToken);
       setPushCaps(detectBrowserPushCapabilities());
       if (result.ok && result.subscription) {
         setPushSubscribed(true);
+        setPushError(null);
         setPushSubs((prev) => {
           const rest = prev.filter((s) => s.subscriptionId !== result.subscription!.subscriptionId);
           return [result.subscription!, ...rest];
@@ -1209,14 +1262,18 @@ export default function App() {
         showToast('success', 'Desktop & mobile push notifications enabled.');
       } else {
         setPushSubscribed(Boolean(await getActiveBrowserPushSubscription()));
-        showToast('info', result.error || 'Could not enable push notifications.');
+        const errMsg = result.error || 'Could not enable push notifications.';
+        setPushError(errMsg);
+        showToast(result.permission === 'granted' ? 'info' : 'error', errMsg);
       }
     } catch (err) {
       if (err instanceof ApiAuthError) {
         handleAuthExpiry(err.message);
         return;
       }
-      showToast('error', err instanceof Error ? err.message : 'Failed to enable push notifications.');
+      const errMsg = err instanceof Error ? err.message : 'Failed to enable push notifications.';
+      setPushError(errMsg);
+      showToast('error', errMsg);
     } finally {
       setPushBusy(false);
     }
@@ -1256,35 +1313,79 @@ export default function App() {
     }
   };
 
+  const handleRefreshPushStatus = async () => {
+    const caps = detectBrowserPushCapabilities();
+    setPushCaps(caps);
+    const activeBrowserSub = await getActiveBrowserPushSubscription();
+    setPushSubscribed(Boolean(activeBrowserSub));
+
+    if (caps.permission === 'granted') {
+      if (health?.pushConfigured && !activeBrowserSub && user && accessToken) {
+        await handleEnablePush();
+        return;
+      }
+      showToast('success', 'Browser notification permission is allowed.');
+    } else if (caps.permission === 'denied') {
+      showToast(
+        'info',
+        caps.isInIframe
+          ? 'Notifications are blocked inside the preview frame. Use "Open in New Tab to Enable" below.'
+          : 'Notifications are still blocked in your browser site settings. Change Notifications to Allow, then click Re-check Permission.'
+      );
+    } else {
+      showToast('info', 'Click Enable Notifications to allow alerts.');
+    }
+  };
+
   const handleTestPush = async () => {
     if (!user || !accessToken) return;
     const caps = detectBrowserPushCapabilities();
     setPushCaps(caps);
     if (caps.permission !== 'granted') {
-      showToast('info', 'Grant notification permission first using Enable Notifications.');
-      return;
-    }
-    if (!health?.pushConfigured) {
       showToast(
         'info',
-        'VAPID keys are not set on the server yet. Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY to send test Web Push notifications.'
+        caps.isInIframe
+          ? 'Notifications are blocked inside this preview frame. Click "Open in New Tab to Enable" to test OS push notifications.'
+          : caps.permission === 'denied'
+            ? 'Notifications are blocked in your browser settings. Allow Notifications in your address bar, then click Re-check Permission.'
+            : 'Grant notification permission first using Enable Notifications.'
       );
       return;
     }
+
     setTestingPush(true);
     try {
-      const result = await sendTestPushApi(accessToken, pushSubsRef.current);
-      if (result.expiredEndpoints?.length) {
-        await cleanupExpiredPushEndpoints(user.uid, result.expiredEndpoints);
+      await unlockNotificationAudio();
+      if (health?.pushConfigured && pushSubsRef.current.length > 0) {
+        const result = await sendTestPushApi(accessToken, pushSubsRef.current);
+        if (result.expiredEndpoints?.length) {
+          await cleanupExpiredPushEndpoints(user.uid, result.expiredEndpoints);
+        }
+        if (result.sentCount > 0) {
+          const activeSettingsSnapshot = settings || DEFAULT_USER_SETTINGS(user.uid);
+          void playPresetSound(activeSettingsSnapshot.notificationPreferences.soundPreset, false);
+          showToast('success', `Test push notification sent to ${result.sentCount} device(s).`);
+          return;
+        }
       }
-      if (result.sentCount > 0) {
-        showToast('success', `Test push notification sent to ${result.sentCount} device(s).`);
-      } else if (result.status === 'no_subscription') {
-        showToast('info', 'No active push subscription found. Click Enable Notifications first.');
-      } else if (result.status === 'unconfigured') {
-        showToast('info', 'Server VAPID keys are not configured yet.');
+
+      const shown = await showForegroundBrowserNotification({
+        title: 'inBox2Whatsapp Test Alert',
+        body: 'Browser OS notifications and sound alerts are active on this device.',
+        tag: 'inbox2wa-test-alert',
+        url: '/',
+      });
+      const activeSettingsSnapshot = settings || DEFAULT_USER_SETTINGS(user.uid);
+      void playPresetSound(activeSettingsSnapshot.notificationPreferences.soundPreset, false);
+      if (shown) {
+        showToast(
+          'success',
+          health?.pushConfigured
+            ? 'Test browser notification shown! Click Enable Notifications to also link background push.'
+            : 'Test browser notification shown! (Add VAPID keys on the server for background push when the tab is closed.)'
+        );
       } else {
-        showToast('error', result.error || 'Test push notification failed.');
+        showToast('error', 'Could not display browser notification. Check OS Focus/Do Not Disturb settings.');
       }
     } catch (err) {
       if (err instanceof ApiAuthError) {
@@ -1749,9 +1850,11 @@ export default function App() {
                 pushConfigured={Boolean(health?.pushConfigured)}
                 pushBusy={pushBusy}
                 pushSubscribed={pushSubscribed}
+                pushError={pushError}
                 testingPush={testingPush}
                 onEnablePush={handleEnablePush}
                 onDisablePush={handleDisablePush}
+                onRefreshPushStatus={handleRefreshPushStatus}
                 onTestPush={handleTestPush}
                 onTestSound={handleTestSound}
                 onDeleteAllData={handleDeleteAllData}
