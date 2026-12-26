@@ -17,11 +17,14 @@ interface EmailsViewProps {
   mode: 'inbox' | 'important' | 'spam';
   emails: EmailRecord[];
   selectedEmail: EmailRecord | null;
+  gmailTokenActive: boolean;
+  gmailAddress?: string;
   syncing: boolean;
   reanalyzingId: string | null;
   sendingAlertId: string | null;
   onSelectEmail: (email: EmailRecord | null) => void;
   onSyncNow: () => void;
+  onConnectGmail: () => void;
   onOverrideClassification: (email: EmailRecord, next: EmailClassification) => void;
   onReanalyze: (email: EmailRecord) => void;
   onManualWhatsAppAlert: (email: EmailRecord) => void;
@@ -48,11 +51,14 @@ export function EmailsView({
   mode,
   emails,
   selectedEmail,
+  gmailTokenActive,
+  gmailAddress,
   syncing,
   reanalyzingId,
   sendingAlertId,
   onSelectEmail,
   onSyncNow,
+  onConnectGmail,
   onOverrideClassification,
   onReanalyze,
   onManualWhatsAppAlert,
@@ -128,6 +134,23 @@ export function EmailsView({
           {syncing ? 'Syncing...' : 'Sync Gmail'}
         </button>
       </div>
+
+      {!gmailTokenActive && (
+        <div className="bg-[#F5F3FF] border border-[#DDD6FE] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <p className="text-xs text-[#4C1D95] leading-relaxed">
+            {gmailAddress
+              ? `Authorize read-only Gmail access for ${gmailAddress} (or switch accounts) to fetch new messages in this browser session.`
+              : 'Connect your personal Gmail account with read-only OAuth to start syncing your inbox.'}
+          </p>
+          <button
+            type="button"
+            onClick={onConnectGmail}
+            className="px-3.5 py-1.5 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap shrink-0"
+          >
+            {gmailAddress ? 'Reconnect Gmail' : 'Connect Gmail'}
+          </button>
+        </div>
+      )}
 
       {/* Filters toolbar */}
       <div className="bg-white border border-[#E4E1EE] rounded-xl p-3.5 flex flex-col lg:flex-row gap-3">

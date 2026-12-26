@@ -6,23 +6,48 @@ import type {
   WhatsAppLiveState,
 } from '../types/app';
 
+export type ApiAuthErrorCode =
+  | 'FIREBASE_AUTH_MISSING'
+  | 'FIREBASE_AUTH_INVALID'
+  | 'FIREBASE_AUTH_EXPIRED'
+  | 'EMAIL_NOT_VERIFIED'
+  | 'GMAIL_TOKEN_MISSING'
+  | 'GMAIL_TOKEN_EXPIRED'
+  | 'FORBIDDEN_CROSS_USER';
+
 export class ApiAuthError extends Error {
-  constructor(message: string) {
+  code?: ApiAuthErrorCode | string;
+  constructor(message: string, code?: string) {
     super(message);
     this.name = 'ApiAuthError';
+    this.code = code;
   }
+}
+
+export function isGmailTokenError(err: unknown): boolean {
+  return (
+    err instanceof ApiAuthError &&
+    (err.code === 'GMAIL_TOKEN_MISSING' || err.code === 'GMAIL_TOKEN_EXPIRED')
+  );
 }
 
 async function apiRequest<T>(
   url: string,
-  token: string | null,
-  options: { method?: 'GET' | 'POST' | 'PUT'; body?: Record<string, unknown> } = {}
+  firebaseIdToken: string | null,
+  options: {
+    method?: 'GET' | 'POST' | 'PUT';
+    body?: Record<string, unknown>;
+    gmailAccessToken?: string | null;
+  } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  if (firebaseIdToken) {
+    headers.Authorization = `Bearer ${firebaseIdToken}`;
+  }
+  if (options.gmailAccessToken) {
+    headers['X-Gmail-Access-Token'] = options.gmailAccessToken;
   }
   if (options.body) {
     headers['Content-Type'] = 'application/json';
@@ -35,8 +60,13 @@ async function apiRequest<T>(
   });
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (res.status === 401) {
-    throw new ApiAuthError(String(data.error || 'Session expired. Please reconnect your Google account.'));
+  const code = typeof data.code === 'string' ? data.code : undefined;
+
+  if (res.status === 401 || (res.status === 403 && (code === 'EMAIL_NOT_VERIFIED' || code === 'FORBIDDEN_CROSS_USER'))) {
+    throw new ApiAuthError(
+      String(data.error || 'Authentication expired. Please sign in again.'),
+      code
+    );
   }
   if (!res.ok) {
     throw new Error(String(data.error || data.message || `Request failed (${res.status})`));
@@ -53,7 +83,8 @@ export async function fetchHealth(): Promise<HealthStatus> {
 }
 
 export async function syncGmailInbox(
-  token: string,
+  firebaseIdToken: string,
+  gmailAccessToken: string,
   payload: { historyId?: string; maxResults?: number; knownMessageIds?: string[]; forceFullSync?: boolean }
 ): Promise<{
   emailAddress: string;
@@ -68,11 +99,15 @@ export async function syncGmailInbox(
   syncedAt: string;
   messages: ParsedGmailMessage[];
 }> {
-  return apiRequest('/api/gmail/sync', token, { method: 'POST', body: payload });
+  return apiRequest('/api/gmail/sync', firebaseIdToken, {
+    method: 'POST',
+    body: payload,
+    gmailAccessToken,
+  });
 }
 
 export async function classifyEmailApi(
-  token: string,
+  firebaseIdToken: string,
   payload: {
     sender: string;
     senderEmail: string;
@@ -87,14 +122,14 @@ export async function classifyEmailApi(
     correctionHints?: string[];
   }
 ): Promise<{ result: AIClassificationResult }> {
-  return apiRequest('/api/ai/classify', token, { method: 'POST', body: payload });
+  return apiRequest('/api/ai/classify', firebaseIdToken, { method: 'POST', body: payload });
 }
 
-export async function fetchWhatsAppStatus(token: string): Promise<WhatsAppLiveState> {
-  return apiRequest('/api/whatsapp/status', token);
+export async function fetchWhatsAppStatus(firebaseIdToken: string): Promise<WhatsAppLiveState> {
+  return apiRequest('/api/whatsapp/status', firebaseIdToken);
 }
 
-export async function fetchWhatsAppQr(token: string): Promise<{
+export async function fetchWhatsAppQr(firebaseIdToken: string): Promise<{
   available: boolean;
   status: WhatsAppLiveState['status'];
   qrCodeDataUrl: string | null;
@@ -102,20 +137,23 @@ export async function fetchWhatsAppQr(token: string): Promise<{
   message: string;
   error: string | null;
 }> {
-  return apiRequest('/api/whatsapp/qr', token);
+  return apiRequest('/api/whatsapp/qr', firebaseIdToken);
 }
 
-export async function connectWhatsAppApi(token: string): Promise<WhatsAppLiveState> {
-  return apiRequest('/api/whatsapp/connect', token, { method: 'POST', body: {} });
+export async function connectWhatsAppApi(firebaseIdToken: string): Promise<WhatsAppLiveState> {
+  return apiRequest('/api/whatsapp/connect', firebaseIdToken, { method: 'POST', body: {} });
 }
 
-export async function disconnectWhatsAppApi(token: string, logout = false): Promise<WhatsAppLiveState> {
-  return apiRequest('/api/whatsapp/disconnect', token, { method: 'POST', body: { logout } });
+export async function disconnectWhatsAppApi(
+  firebaseIdToken: string,
+  logout = false
+): Promise<WhatsAppLiveState> {
+  return apiRequest('/api/whatsapp/disconnect', firebaseIdToken, { method: 'POST', body: { logout } });
 }
 
 async function postWhatsAppSend(
   url: string,
-  token: string,
+  firebaseIdToken: string,
   body: Record<string, unknown>
 ): Promise<{
   confirmed: boolean;
@@ -133,7 +171,7 @@ async function postWhatsAppSend(
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${firebaseIdToken}`,
       },
       body: JSON.stringify(body),
       signal: controller.signal,
@@ -145,9 +183,10 @@ async function postWhatsAppSend(
       recipient?: string;
       sentAt?: string;
       error?: string;
+      code?: string;
     };
-    if (res.status === 401) {
-      throw new ApiAuthError(data.error || 'Session expired. Please reconnect your Google account.');
+    if (res.status === 401 || (res.status === 403 && data.code === 'EMAIL_NOT_VERIFIED')) {
+      throw new ApiAuthError(data.error || 'Authentication expired. Please sign in again.', data.code);
     }
     return {
       confirmed: Boolean(data.confirmed),
@@ -175,7 +214,7 @@ async function postWhatsAppSend(
 }
 
 export async function sendWhatsAppMessageApi(
-  token: string,
+  firebaseIdToken: string,
   payload: { recipientPhone?: string; message: string }
 ): Promise<{
   confirmed: boolean;
@@ -185,11 +224,11 @@ export async function sendWhatsAppMessageApi(
   sentAt?: string;
   error?: string;
 }> {
-  return postWhatsAppSend('/api/whatsapp/send', token, payload);
+  return postWhatsAppSend('/api/whatsapp/send', firebaseIdToken, payload);
 }
 
 export async function sendTestWhatsAppApi(
-  token: string,
+  firebaseIdToken: string,
   recipientPhone?: string
 ): Promise<{
   confirmed: boolean;
@@ -199,7 +238,9 @@ export async function sendTestWhatsAppApi(
   sentAt?: string;
   error?: string;
 }> {
-  return postWhatsAppSend('/api/whatsapp/test-message', token, { recipientPhone: recipientPhone || '' });
+  return postWhatsAppSend('/api/whatsapp/test-message', firebaseIdToken, {
+    recipientPhone: recipientPhone || '',
+  });
 }
 
 export interface PushDispatchApiResult {
@@ -213,40 +254,40 @@ export interface PushDispatchApiResult {
   error?: string;
 }
 
-export async function fetchPushPublicKey(token: string): Promise<{
+export async function fetchPushPublicKey(firebaseIdToken: string): Promise<{
   configured: boolean;
   publicKey: string | null;
   message: string;
 }> {
-  return apiRequest('/api/push/public-key', token);
+  return apiRequest('/api/push/public-key', firebaseIdToken);
 }
 
 export async function registerPushSubscriptionApi(
-  token: string,
+  firebaseIdToken: string,
   subscription: { endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }
 ): Promise<{ ok: boolean; registered: boolean }> {
-  return apiRequest('/api/push/subscribe', token, { method: 'POST', body: subscription });
+  return apiRequest('/api/push/subscribe', firebaseIdToken, { method: 'POST', body: subscription });
 }
 
 export async function syncPushSubscriptionsApi(
-  token: string,
+  firebaseIdToken: string,
   subscriptions: Array<{ endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }>
 ): Promise<{ ok: boolean; syncedCount: number }> {
-  return apiRequest('/api/push/sync-subscriptions', token, {
+  return apiRequest('/api/push/sync-subscriptions', firebaseIdToken, {
     method: 'POST',
     body: { subscriptions },
   });
 }
 
 export async function unregisterPushSubscriptionApi(
-  token: string,
+  firebaseIdToken: string,
   endpoint: string
 ): Promise<{ ok: boolean; removed: boolean }> {
-  return apiRequest('/api/push/unsubscribe', token, { method: 'POST', body: { endpoint } });
+  return apiRequest('/api/push/unsubscribe', firebaseIdToken, { method: 'POST', body: { endpoint } });
 }
 
 export async function dispatchPushAlertApi(
-  token: string,
+  firebaseIdToken: string,
   payload: {
     emailId: string;
     gmailMessageId: string;
@@ -258,13 +299,15 @@ export async function dispatchPushAlertApi(
     subscriptions?: Array<{ endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }>;
   }
 ): Promise<PushDispatchApiResult> {
-  return apiRequest('/api/push/dispatch', token, { method: 'POST', body: payload });
+  return apiRequest('/api/push/dispatch', firebaseIdToken, { method: 'POST', body: payload });
 }
 
 export async function sendTestPushApi(
-  token: string,
+  firebaseIdToken: string,
   subscriptions?: Array<{ endpoint: string; keys: { p256dh: string; auth: string }; platform?: string }>
 ): Promise<PushDispatchApiResult> {
-  return apiRequest('/api/push/test', token, { method: 'POST', body: { subscriptions: subscriptions || [] } });
+  return apiRequest('/api/push/test', firebaseIdToken, {
+    method: 'POST',
+    body: { subscriptions: subscriptions || [] },
+  });
 }
-

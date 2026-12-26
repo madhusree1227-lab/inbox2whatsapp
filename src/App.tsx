@@ -31,10 +31,19 @@ import {
   type WhatsAppLiveState,
 } from './types/app';
 import {
-  clearAccessToken,
+  clearGmailAccessToken,
+  connectGmailAccount,
+  formatFirebaseAuthError,
+  getFirebaseIdToken,
+  getGmailAccessToken,
   googleSignIn,
   initAuth,
+  loginWithEmailPassword,
   logoutUser,
+  registerWithEmailPassword,
+  reloadCurrentUser,
+  resendVerificationEmail,
+  resetPassword,
 } from './lib/firebase';
 import {
   clearAllInAppAlerts,
@@ -66,12 +75,14 @@ import {
   fetchHealth,
   fetchWhatsAppStatus,
   fetchWhatsAppQr,
+  isGmailTokenError,
   sendTestPushApi,
   sendTestWhatsAppApi,
   sendWhatsAppMessageApi,
   syncGmailInbox,
   syncPushSubscriptionsApi,
 } from './lib/apiClient';
+import { validateRecipientPhone } from './utils/phone';
 import {
   disableBrowserPushNotifications,
   enableBrowserPushNotifications,
@@ -122,12 +133,12 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboar
 
 export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [needsAuth, setNeedsAuth] = useState(true);
-  const [returningUserEmail, setReturningUserEmail] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [gmailToken, setGmailToken] = useState<string | null>(null);
+  const [connectingGmail, setConnectingGmail] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authInfoNotice, setAuthInfoNotice] = useState<string | null>(null);
 
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -221,11 +232,36 @@ export default function App() {
   }, []);
 
   const handleAuthExpiry = useCallback((message: string) => {
-    clearAccessToken();
-    setAccessToken(null);
-    setNeedsAuth(true);
+    clearGmailAccessToken();
+    setGmailToken(null);
     setAuthNotice(message);
+    void logoutUser();
   }, []);
+
+  const requireIdToken = useCallback(async (forceRefresh = false): Promise<string> => {
+    const idToken = await getFirebaseIdToken(forceRefresh);
+    if (!idToken) {
+      throw new ApiAuthError('Your session expired. Please sign in again.', 'FIREBASE_AUTH_EXPIRED');
+    }
+    return idToken;
+  }, []);
+
+  const handleApiFailure = useCallback(
+    (err: unknown, fallbackMessage: string) => {
+      if (isGmailTokenError(err)) {
+        clearGmailAccessToken();
+        setGmailToken(null);
+        showToast('info', 'Gmail authorization expired. Click Connect Gmail to grant read-only sync access again.');
+        return;
+      }
+      if (err instanceof ApiAuthError) {
+        handleAuthExpiry(err.message);
+        return;
+      }
+      showToast('error', err instanceof Error ? err.message : fallbackMessage);
+    },
+    [handleAuthExpiry, showToast]
+  );
 
   // Unlock Web Audio after a user interaction to respect browser autoplay rules
   useEffect(() => {
@@ -366,7 +402,8 @@ export default function App() {
       );
   }, []);
 
-  const hydrateUserData = useCallback(async (signedInUser: User, token: string) => {
+  const hydrateUserData = useCallback(async (signedInUser: User) => {
+    const idToken = await signedInUser.getIdToken();
     await upsertUserProfile(signedInUser);
     const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa] =
       await Promise.all([
@@ -376,7 +413,7 @@ export default function App() {
         loadNotifications(signedInUser.uid, 150),
         loadInAppAlerts(signedInUser.uid, 150).catch(() => []),
         loadPushSubscriptions(signedInUser.uid).catch(() => []),
-        fetchWhatsAppStatus(token).catch(() => null),
+        fetchWhatsAppStatus(idToken).catch(() => null),
       ]);
     setSettings(loadedSettings);
     setGmailMeta(loadedGmail);
@@ -391,56 +428,11 @@ export default function App() {
     setPushSubscribed(Boolean(activeBrowserSub));
 
     if (loadedSubs.length > 0) {
-      void syncPushSubscriptionsApi(token, loadedSubs).catch(() => {});
+      void syncPushSubscriptionsApi(idToken, loadedSubs).catch(() => {});
     }
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (signedInUser, token) => {
-        setUser(signedInUser);
-        setAccessToken(token);
-        setReturningUserEmail(null);
-        setNeedsAuth(false);
-        setIsCheckingAuth(false);
-        void hydrateUserData(signedInUser, token).catch(() => {});
-      },
-      (existingUser) => {
-        setUser(existingUser);
-        setAccessToken(null);
-        setReturningUserEmail(existingUser?.email || null);
-        setNeedsAuth(true);
-        setIsCheckingAuth(false);
-      }
-    );
-    return unsubscribe;
-  }, [hydrateUserData]);
-
-  const handleSignIn = useCallback(async () => {
-    setIsSigningIn(true);
-    setAuthNotice(null);
-    try {
-      const { user: signedInUser, accessToken: token } = await googleSignIn();
-      setUser(signedInUser);
-      setAccessToken(token);
-      setReturningUserEmail(null);
-      setNeedsAuth(false);
-      await hydrateUserData(signedInUser, token);
-      showToast('success', 'Connected to Google and Gmail.');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in was cancelled or blocked.';
-      setAuthNotice(msg);
-    } finally {
-      setIsSigningIn(false);
-    }
-  }, [hydrateUserData, showToast]);
-
-  const handleLogout = useCallback(async () => {
-    await logoutUser();
-    setUser(null);
-    setAccessToken(null);
-    setNeedsAuth(true);
-    setReturningUserEmail(null);
+  const clearWorkspaceState = useCallback(() => {
     setEmails([]);
     setNotifications([]);
     setAlerts([]);
@@ -448,12 +440,181 @@ export default function App() {
     setPushSubs([]);
     setPushSubscribed(false);
     setGmailMeta(null);
+    setGmailToken(null);
     setWhatsAppState(null);
+    setLastSyncStats(null);
     setLastTestResult(null);
     setSelectedEmail(null);
     setSettings(null);
     setActiveView('dashboard');
   }, []);
+
+  useEffect(() => {
+    const unsubscribe = initAuth((authUser) => {
+      setUser(authUser);
+      setIsCheckingAuth(false);
+      if (!authUser) {
+        clearWorkspaceState();
+        return;
+      }
+      if (!authUser.emailVerified) {
+        setGmailToken(null);
+        return;
+      }
+      setAuthNotice(null);
+      setAuthInfoNotice(null);
+      setGmailToken(getGmailAccessToken());
+      void hydrateUserData(authUser).catch(() => {});
+    });
+    return unsubscribe;
+  }, [clearWorkspaceState, hydrateUserData]);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setIsSigningIn(true);
+    setAuthNotice(null);
+    setAuthInfoNotice(null);
+    try {
+      const { user: signedInUser, gmailAccessToken, gmailEmail } = await googleSignIn();
+      setUser(signedInUser);
+      setGmailToken(gmailAccessToken);
+      if (signedInUser.emailVerified) {
+        await hydrateUserData(signedInUser);
+        if (gmailEmail && gmailAccessToken) {
+          await saveGmailConnection({
+            userId: signedInUser.uid,
+            gmailAddress: gmailEmail,
+            connectionStatus: 'connected',
+            lastSyncTime: '',
+            historyId: '',
+            lastError: '',
+          }).catch(() => {});
+        }
+        showToast(
+          'success',
+          gmailAccessToken ? 'Signed in and connected Gmail.' : 'Signed in. Click Connect Gmail to sync your inbox.'
+        );
+      }
+    } catch (err) {
+      setAuthNotice(formatFirebaseAuthError(err));
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [hydrateUserData, showToast]);
+
+  const handleEmailSignIn = useCallback(
+    async (email: string, password: string) => {
+      setIsSigningIn(true);
+      setAuthNotice(null);
+      setAuthInfoNotice(null);
+      try {
+        const signedInUser = await loginWithEmailPassword(email, password);
+        setUser(signedInUser);
+        if (signedInUser.emailVerified) {
+          await hydrateUserData(signedInUser);
+          showToast('success', 'Signed in to your workspace.');
+        }
+      } catch (err) {
+        setAuthNotice(formatFirebaseAuthError(err));
+      } finally {
+        setIsSigningIn(false);
+      }
+    },
+    [hydrateUserData, showToast]
+  );
+
+  const handleEmailRegister = useCallback(async (name: string, email: string, password: string) => {
+    setIsSigningIn(true);
+    setAuthNotice(null);
+    setAuthInfoNotice(null);
+    try {
+      const createdUser = await registerWithEmailPassword(name, email, password);
+      setUser(createdUser);
+      setAuthInfoNotice('Verification email sent! Check your inbox and spam folder.');
+    } catch (err) {
+      setAuthNotice(formatFirebaseAuthError(err));
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, []);
+
+  const handlePasswordReset = useCallback(async (email: string) => {
+    setIsSigningIn(true);
+    setAuthNotice(null);
+    setAuthInfoNotice(null);
+    try {
+      await resetPassword(email);
+    } catch (err) {
+      setAuthNotice(formatFirebaseAuthError(err));
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, []);
+
+  const handleResendVerification = useCallback(async () => {
+    setAuthNotice(null);
+    setAuthInfoNotice(null);
+    try {
+      await resendVerificationEmail();
+      setAuthInfoNotice('A new verification link was sent to your email.');
+    } catch (err) {
+      setAuthNotice(formatFirebaseAuthError(err));
+    }
+  }, []);
+
+  const handleCheckVerification = useCallback(async () => {
+    setAuthNotice(null);
+    setAuthInfoNotice(null);
+    try {
+      const { user: refreshed, emailVerified } = await reloadCurrentUser();
+      if (refreshed && emailVerified) {
+        setUser({ ...refreshed } as User);
+        await hydrateUserData(refreshed);
+        showToast('success', 'Email verified! Welcome to inBox2Whatsapp.');
+      } else {
+        setAuthNotice('Email is not verified yet. Open the link in your inbox, then click Continue again.');
+      }
+    } catch (err) {
+      setAuthNotice(formatFirebaseAuthError(err));
+    }
+  }, [hydrateUserData, showToast]);
+
+  const handleConnectGmail = useCallback(async (): Promise<string | null> => {
+    if (!user || !user.emailVerified || connectingGmail) return null;
+    setConnectingGmail(true);
+    try {
+      const { gmailAccessToken, gmailEmail } = await connectGmailAccount();
+      setGmailToken(gmailAccessToken);
+      const existingMeta = gmailMeta;
+      const updatedMeta: GmailConnectionMeta = {
+        userId: user.uid,
+        gmailAddress: gmailEmail || existingMeta?.gmailAddress || '',
+        connectionStatus: 'connected',
+        lastSyncTime: existingMeta?.lastSyncTime || '',
+        historyId:
+          existingMeta?.gmailAddress && gmailEmail && existingMeta.gmailAddress !== gmailEmail
+            ? ''
+            : existingMeta?.historyId || '',
+        lastError: '',
+      };
+      await saveGmailConnection(updatedMeta).catch(() => {});
+      setGmailMeta(updatedMeta);
+      showToast('success', `Connected Gmail account${gmailEmail ? ` (${gmailEmail})` : ''}.`);
+      return gmailAccessToken;
+    } catch (err) {
+      showToast('error', formatFirebaseAuthError(err));
+      return null;
+    } finally {
+      setConnectingGmail(false);
+    }
+  }, [connectingGmail, gmailMeta, showToast, user]);
+
+  const handleLogout = useCallback(async () => {
+    await logoutUser();
+    setUser(null);
+    setAuthNotice(null);
+    setAuthInfoNotice(null);
+    clearWorkspaceState();
+  }, [clearWorkspaceState]);
 
   // Fetch fresh WhatsApp status (and QR if waiting)
   const loadLiveWhatsAppWithQr = useCallback(async (token: string) => {
@@ -706,14 +867,22 @@ export default function App() {
   );
 
   const handleSyncNow = useCallback(async (force = false) => {
-    if (!user || !accessToken || syncing) return;
+    if (!user || !user.emailVerified || syncing) return;
     void unlockNotificationAudio();
+
+    let activeGmailToken = gmailToken || getGmailAccessToken();
+    if (!activeGmailToken) {
+      activeGmailToken = await handleConnectGmail();
+      if (!activeGmailToken) return;
+    }
+
     setSyncing(true);
     try {
+      const idToken = await requireIdToken();
       const activeSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
       const knownIds = emails.map((e) => e.gmailMessageId);
       const forceFullSync = force === true || knownIds.length === 0;
-      const syncResp = await syncGmailInbox(accessToken, {
+      const syncResp = await syncGmailInbox(idToken, activeGmailToken, {
         historyId: forceFullSync ? undefined : gmailMeta?.historyId || undefined,
         maxResults: activeSettings.syncPreferences.maxEmailsPerSync,
         knownMessageIds: forceFullSync ? [] : knownIds,
@@ -768,7 +937,7 @@ export default function App() {
 
         if (activeSettings.aiPreferences.enabled) {
           try {
-            const { result } = await classifyEmailApi(accessToken, {
+            const { result } = await classifyEmailApi(idToken, {
               sender: parsed.sender,
               senderEmail: parsed.senderEmail,
               subject: parsed.subject,
@@ -817,7 +986,7 @@ export default function App() {
 
         if (record.aiStatus === 'analyzed') {
           try {
-            await dispatchInboxAndPushAlert(record, user, accessToken, activeSettings);
+            await dispatchInboxAndPushAlert(record, user, idToken, activeSettings);
           } catch (alertErr) {
             if (alertErr instanceof ApiAuthError) throw alertErr;
             if (apiErrors.length < 5) {
@@ -825,7 +994,7 @@ export default function App() {
             }
           }
           try {
-            await dispatchEmailNotification(record, user, accessToken, activeSettings, false);
+            await dispatchEmailNotification(record, user, idToken, activeSettings, false);
           } catch (notifErr) {
             if (notifErr instanceof ApiAuthError) throw notifErr;
             if (apiErrors.length < 5) {
@@ -909,48 +1078,47 @@ export default function App() {
         );
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Gmail synchronization failed.');
+      handleApiFailure(err, 'Gmail synchronization failed.');
     } finally {
       setSyncing(false);
     }
   }, [
     user,
-    accessToken,
+    gmailToken,
     syncing,
     settings,
     emails,
     gmailMeta,
+    handleConnectGmail,
+    requireIdToken,
     dispatchEmailNotification,
     dispatchInboxAndPushAlert,
-    handleAuthExpiry,
+    handleApiFailure,
     showToast,
   ]);
 
-  // Optional auto-sync timer when enabled in user settings
+  // Optional auto-sync timer when enabled in user settings (requires an active Gmail token in memory)
   useEffect(() => {
-    if (!settings?.syncPreferences.autoSyncEnabled || !accessToken || !user) return;
+    if (!settings?.syncPreferences.autoSyncEnabled || !gmailToken || !user?.emailVerified) return;
     const ms = Math.max(1, settings.syncPreferences.intervalMinutes) * 60 * 1000;
     const timer = window.setInterval(() => {
       void handleSyncNow();
     }, ms);
     return () => window.clearInterval(timer);
-  }, [settings?.syncPreferences.autoSyncEnabled, settings?.syncPreferences.intervalMinutes, accessToken, user, handleSyncNow]);
+  }, [settings?.syncPreferences.autoSyncEnabled, settings?.syncPreferences.intervalMinutes, gmailToken, user?.emailVerified, handleSyncNow]);
 
   // Fetch fresh WhatsApp status (and QR if waiting) whenever Settings opens
   useEffect(() => {
-    if (!accessToken || activeView !== 'settings') return;
+    if (!user?.emailVerified || activeView !== 'settings') return;
     let cancelled = false;
-    loadLiveWhatsAppWithQr(accessToken)
+    void requireIdToken()
+      .then((idToken) => loadLiveWhatsAppWithQr(idToken))
       .then((next) => {
         if (!cancelled) setWhatsAppState(next);
       })
       .catch((err) => {
         if (cancelled) return;
-        if (err instanceof ApiAuthError) {
+        if (err instanceof ApiAuthError && !isGmailTokenError(err)) {
           handleAuthExpiry(err.message);
           return;
         }
@@ -972,14 +1140,15 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, activeView, handleAuthExpiry, loadLiveWhatsAppWithQr]);
+  }, [user?.emailVerified, activeView, handleAuthExpiry, loadLiveWhatsAppWithQr, requireIdToken]);
 
   // Poll WhatsApp status gently only while waiting for QR scan / connecting
   useEffect(() => {
-    if (!accessToken || !user) return;
+    if (!user?.emailVerified) return;
     if (whatsappState?.status !== 'qr_ready' && whatsappState?.status !== 'connecting') return;
     const timer = window.setInterval(() => {
-      loadLiveWhatsAppWithQr(accessToken)
+      void requireIdToken()
+        .then((idToken) => loadLiveWhatsAppWithQr(idToken))
         .then((next) => {
           setWhatsAppState(next);
           if (next.status === 'connected') {
@@ -998,7 +1167,7 @@ export default function App() {
         .catch(() => {});
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [whatsappState?.status, accessToken, user, loadLiveWhatsAppWithQr, showToast]);
+  }, [whatsappState?.status, user, loadLiveWhatsAppWithQr, requireIdToken, showToast]);
 
   const handleOverrideClassification = async (email: EmailRecord, next: EmailClassification) => {
     if (!user || !settings) return;
@@ -1033,10 +1202,11 @@ export default function App() {
   };
 
   const handleReanalyze = async (email: EmailRecord) => {
-    if (!accessToken || !settings) return;
+    if (!user?.emailVerified || !settings) return;
     setReanalyzingId(email.emailId);
     try {
-      const { result } = await classifyEmailApi(accessToken, {
+      const idToken = await requireIdToken();
+      const { result } = await classifyEmailApi(idToken, {
         sender: email.sender,
         senderEmail: email.senderEmail,
         subject: email.subject,
@@ -1069,39 +1239,33 @@ export default function App() {
       setSelectedEmail(updated);
       showToast('success', `Re-analyzed as ${result.classification}.`);
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'AI re-analysis failed.');
+      handleApiFailure(err, 'AI re-analysis failed.');
     } finally {
       setReanalyzingId(null);
     }
   };
 
   const handleManualWhatsAppAlert = async (email: EmailRecord) => {
-    if (!user || !accessToken || !settings) return;
+    if (!user?.emailVerified || !settings) return;
     void unlockNotificationAudio();
     setSendingAlertId(email.emailId);
     try {
-      await dispatchEmailNotification(email, user, accessToken, settings, true);
+      const idToken = await requireIdToken();
+      await dispatchEmailNotification(email, user, idToken, settings, true);
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Failed to send alert.');
+      handleApiFailure(err, 'Failed to send alert.');
     } finally {
       setSendingAlertId(null);
     }
   };
 
   const handleRetryNotification = async (notif: NotificationRecord) => {
-    if (!accessToken) return;
+    if (!user?.emailVerified) return;
     void unlockNotificationAudio();
     setRetryingId(notif.notificationId);
     try {
-      const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
+      const idToken = await requireIdToken();
+      const live = await loadLiveWhatsAppWithQr(idToken).catch(() => null);
       if (live) setWhatsAppState(live);
       if (live?.status !== 'connected') {
         showToast(
@@ -1110,7 +1274,7 @@ export default function App() {
         );
         return;
       }
-      const result = await sendWhatsAppMessageApi(accessToken, {
+      const result = await sendWhatsAppMessageApi(idToken, {
         recipientPhone: notif.whatsappRecipient,
         message: notif.messageContent,
       });
@@ -1144,26 +1308,23 @@ export default function App() {
       }
       showToast(result.confirmed ? 'success' : 'error', result.confirmed ? 'Retry confirmed sent.' : result.error || 'Retry failed.');
       if (!result.confirmed && /restarting|not connected|disconnected/i.test(result.error || '')) {
-        loadLiveWhatsAppWithQr(accessToken)
+        loadLiveWhatsAppWithQr(idToken)
           .then(setWhatsAppState)
           .catch(() => {});
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Retry failed.');
+      handleApiFailure(err, 'Retry failed.');
     } finally {
       setRetryingId(null);
     }
   };
 
   const handleConnectWhatsApp = async () => {
-    if (!accessToken || !user) return;
+    if (!user?.emailVerified) return;
     setWhatsappBusy(true);
     try {
-      const next = await connectWhatsAppApi(accessToken);
+      const idToken = await requireIdToken();
+      const next = await connectWhatsAppApi(idToken);
       setWhatsAppState(next);
       await saveWhatsAppSessionMeta({
         userId: user.uid,
@@ -1182,39 +1343,32 @@ export default function App() {
         showToast('success', next.message || 'WhatsApp Web session requested.');
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Failed to reach WhatsApp service.');
+      handleApiFailure(err, 'Failed to reach WhatsApp service.');
     } finally {
       setWhatsappBusy(false);
     }
   };
 
   const handleRefreshWhatsApp = async () => {
-    if (!accessToken) return;
+    if (!user?.emailVerified) return;
     setWhatsappBusy(true);
     try {
-      const next = await loadLiveWhatsAppWithQr(accessToken);
+      const idToken = await requireIdToken();
+      const next = await loadLiveWhatsAppWithQr(idToken);
       setWhatsAppState(next);
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      const msg = err instanceof Error ? err.message : 'Unable to refresh WhatsApp status.';
-      showToast('error', msg);
+      handleApiFailure(err, 'Unable to refresh WhatsApp status.');
     } finally {
       setWhatsappBusy(false);
     }
   };
 
   const handleDisconnectWhatsApp = async (logout: boolean) => {
-    if (!accessToken || !user) return;
+    if (!user?.emailVerified) return;
     setWhatsappBusy(true);
     try {
-      const next = await disconnectWhatsAppApi(accessToken, logout);
+      const idToken = await requireIdToken();
+      const next = await disconnectWhatsAppApi(idToken, logout);
       setWhatsAppState(next);
       setLastTestResult(null);
       await saveWhatsAppSessionMeta({
@@ -1228,20 +1382,30 @@ export default function App() {
       });
       showToast('success', logout ? 'Logged out WhatsApp device.' : 'Disconnected WhatsApp session.');
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', 'Failed to disconnect WhatsApp.');
+      handleApiFailure(err, 'Failed to disconnect WhatsApp.');
     } finally {
       setWhatsappBusy(false);
     }
   };
 
   const handleTestWhatsApp = async () => {
-    if (!accessToken) return;
+    if (!user?.emailVerified) return;
     void unlockNotificationAudio();
-    const live = await loadLiveWhatsAppWithQr(accessToken).catch(() => null);
+    let idToken: string;
+    try {
+      idToken = await requireIdToken();
+    } catch (err) {
+      handleApiFailure(err, 'Authentication required.');
+      return;
+    }
+
+    const phoneCheck = validateRecipientPhone(settings?.notificationPreferences.recipientPhone);
+    if (!phoneCheck.valid) {
+      showToast('error', phoneCheck.error || 'Enter a valid WhatsApp recipient phone number in Settings.');
+      return;
+    }
+
+    const live = await loadLiveWhatsAppWithQr(idToken).catch(() => null);
     if (live) setWhatsAppState(live);
     if (live?.status !== 'connected') {
       showToast(
@@ -1253,13 +1417,10 @@ export default function App() {
     setTestingWhatsApp(true);
     setLastTestResult(null);
     try {
-      const result = await sendTestWhatsAppApi(
-        accessToken,
-        settings?.notificationPreferences.recipientPhone
-      );
+      const result = await sendTestWhatsAppApi(idToken, phoneCheck.normalized);
       setLastTestResult(result);
       if (result.confirmed) {
-        const activePrefs = (settings || DEFAULT_USER_SETTINGS(user?.uid || '')).notificationPreferences;
+        const activePrefs = (settings || DEFAULT_USER_SETTINGS(user.uid)).notificationPreferences;
         if (
           shouldPlayWhatsAppAlertSound({
             confirmed: true,
@@ -1282,27 +1443,35 @@ export default function App() {
             : 'Test message could not be sent.');
         showToast('error', errText);
         if (/restarting|not connected|disconnected/i.test(errText)) {
-          loadLiveWhatsAppWithQr(accessToken)
+          loadLiveWhatsAppWithQr(idToken)
             .then(setWhatsAppState)
             .catch(() => {});
         }
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Test WhatsApp send failed.');
+      handleApiFailure(err, 'Test WhatsApp send failed.');
     } finally {
       setTestingWhatsApp(false);
     }
   };
 
   const handleSaveSettings = async (next: UserSettings) => {
+    const phoneCheck = validateRecipientPhone(next.notificationPreferences.recipientPhone);
+    if (!phoneCheck.valid) {
+      showToast('error', phoneCheck.error || 'Invalid recipient WhatsApp number.');
+      return;
+    }
+    const sanitized: UserSettings = {
+      ...next,
+      notificationPreferences: {
+        ...next.notificationPreferences,
+        recipientPhone: phoneCheck.normalized,
+      },
+    };
     setSavingSettings(true);
     try {
-      await saveUserSettings(next);
-      setSettings(next);
+      await saveUserSettings(sanitized);
+      setSettings(sanitized);
       showToast('success', 'Preferences saved.');
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to save preferences.');
@@ -1312,12 +1481,13 @@ export default function App() {
   };
 
   const handleEnablePush = async () => {
-    if (!user || !accessToken) return;
+    if (!user?.emailVerified) return;
     setPushBusy(true);
     setPushError(null);
     try {
+      const idToken = await requireIdToken();
       await unlockNotificationAudio();
-      const result = await enableBrowserPushNotifications(user.uid, accessToken);
+      const result = await enableBrowserPushNotifications(user.uid, idToken);
       setPushCaps(detectBrowserPushCapabilities());
       if (result.ok && result.subscription) {
         setPushSubscribed(true);
@@ -1344,7 +1514,7 @@ export default function App() {
         showToast(result.permission === 'granted' ? 'info' : 'error', errMsg);
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
+      if (err instanceof ApiAuthError && !isGmailTokenError(err)) {
         handleAuthExpiry(err.message);
         return;
       }
@@ -1357,10 +1527,11 @@ export default function App() {
   };
 
   const handleDisablePush = async () => {
-    if (!user || !accessToken) return;
+    if (!user?.emailVerified) return;
     setPushBusy(true);
     try {
-      const result = await disableBrowserPushNotifications(user.uid, accessToken);
+      const idToken = await requireIdToken();
+      const result = await disableBrowserPushNotifications(user.uid, idToken);
       const remainingBrowserSub = await getActiveBrowserPushSubscription();
       setPushSubscribed(Boolean(remainingBrowserSub));
       setPushSubs([]);
@@ -1380,11 +1551,7 @@ export default function App() {
         showToast('error', result.error || 'Failed to disable push notifications.');
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Failed to disable push notifications.');
+      handleApiFailure(err, 'Failed to disable push notifications.');
     } finally {
       setPushBusy(false);
     }
@@ -1397,7 +1564,7 @@ export default function App() {
     setPushSubscribed(Boolean(activeBrowserSub));
 
     if (caps.permission === 'granted') {
-      if (health?.pushConfigured && !activeBrowserSub && user && accessToken) {
+      if (health?.pushConfigured && !activeBrowserSub && user?.emailVerified) {
         await handleEnablePush();
         return;
       }
@@ -1415,7 +1582,7 @@ export default function App() {
   };
 
   const handleTestPush = async () => {
-    if (!user || !accessToken) return;
+    if (!user?.emailVerified) return;
     const caps = detectBrowserPushCapabilities();
     setPushCaps(caps);
     if (caps.permission !== 'granted') {
@@ -1432,9 +1599,10 @@ export default function App() {
 
     setTestingPush(true);
     try {
+      const idToken = await requireIdToken();
       await unlockNotificationAudio();
       if (health?.pushConfigured && pushSubsRef.current.length > 0) {
-        const result = await sendTestPushApi(accessToken, pushSubsRef.current);
+        const result = await sendTestPushApi(idToken, pushSubsRef.current);
         if (result.expiredEndpoints?.length) {
           await cleanupExpiredPushEndpoints(user.uid, result.expiredEndpoints);
         }
@@ -1465,11 +1633,7 @@ export default function App() {
         showToast('error', 'Could not display browser notification. Check OS Focus/Do Not Disturb settings.');
       }
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        handleAuthExpiry(err.message);
-        return;
-      }
-      showToast('error', err instanceof Error ? err.message : 'Test push notification failed.');
+      handleApiFailure(err, 'Test push notification failed.');
     } finally {
       setTestingPush(false);
     }
@@ -1567,7 +1731,7 @@ export default function App() {
 
   // Open email when launched from a push notification click (/?openEmail=... or SW message)
   useEffect(() => {
-    if (!pendingOpenEmailId || isCheckingAuth || needsAuth || emails.length === 0) return;
+    if (!pendingOpenEmailId || isCheckingAuth || !user?.emailVerified || emails.length === 0) return;
     const match = emails.find(
       (e) => e.emailId === pendingOpenEmailId || e.gmailMessageId === pendingOpenEmailId
     );
@@ -1588,7 +1752,7 @@ export default function App() {
       const cleanUrl = `${window.location.pathname}${window.location.hash}`;
       window.history.replaceState({}, '', cleanUrl);
     }
-  }, [pendingOpenEmailId, isCheckingAuth, needsAuth, emails, alerts, selectEmailFromDashboard]);
+  }, [pendingOpenEmailId, isCheckingAuth, user?.emailVerified, emails, alerts, selectEmailFromDashboard]);
 
   if (isCheckingAuth) {
     return (
@@ -1601,14 +1765,21 @@ export default function App() {
     );
   }
 
-  if (needsAuth || !user || !accessToken) {
+  if (!user || !user.emailVerified) {
     return (
       <ErrorBoundary>
         <SignedOutView
-          onSignIn={handleSignIn}
+          onGoogleSignIn={handleGoogleSignIn}
+          onEmailSignIn={handleEmailSignIn}
+          onEmailRegister={handleEmailRegister}
+          onPasswordReset={handlePasswordReset}
           isSigningIn={isSigningIn}
           notice={authNotice}
-          returningUserEmail={returningUserEmail}
+          infoNotice={authInfoNotice}
+          unverifiedEmail={user && !user.emailVerified ? user.email || 'your account' : null}
+          onResendVerification={handleResendVerification}
+          onCheckVerification={handleCheckVerification}
+          onLogoutUnverified={handleLogout}
         />
       </ErrorBoundary>
     );
@@ -1692,7 +1863,7 @@ export default function App() {
             <PWAInstallButton compact />
             <div className="px-2 min-w-0">
               <p className="text-xs font-semibold text-[#0F172A] truncate">
-                {user.displayName || 'Google Account'}
+                {user.displayName || 'Account'}
               </p>
               <p className="text-xs text-[#64748B] truncate">{user.email}</p>
             </div>
@@ -1858,12 +2029,15 @@ export default function App() {
                 emails={emails}
                 notifications={notifications}
                 gmailMeta={gmailMeta}
+                gmailTokenActive={Boolean(gmailToken)}
+                recipientPhone={activeSettings.notificationPreferences.recipientPhone}
                 whatsappState={whatsappState}
                 health={health}
                 lastSyncStats={lastSyncStats}
                 syncing={syncing}
                 testingWhatsApp={testingWhatsApp}
-                onSyncNow={handleSyncNow}
+                onSyncNow={() => void handleSyncNow()}
+                onConnectGmail={() => void handleConnectGmail()}
                 onTestWhatsApp={handleTestWhatsApp}
                 onNavigate={navigate}
                 onSelectEmail={selectEmailFromDashboard}
@@ -1875,11 +2049,14 @@ export default function App() {
                 mode={activeView}
                 emails={emails}
                 selectedEmail={selectedEmail}
+                gmailTokenActive={Boolean(gmailToken)}
+                gmailAddress={gmailMeta?.gmailAddress}
                 syncing={syncing}
                 reanalyzingId={reanalyzingId}
                 sendingAlertId={sendingAlertId}
                 onSelectEmail={setSelectedEmail}
-                onSyncNow={handleSyncNow}
+                onSyncNow={() => void handleSyncNow()}
+                onConnectGmail={() => void handleConnectGmail()}
                 onOverrideClassification={handleOverrideClassification}
                 onReanalyze={handleReanalyze}
                 onManualWhatsAppAlert={handleManualWhatsAppAlert}
@@ -1910,6 +2087,8 @@ export default function App() {
               <SettingsView
                 settings={activeSettings}
                 gmailMeta={gmailMeta}
+                gmailTokenActive={Boolean(gmailToken)}
+                connectingGmail={connectingGmail}
                 whatsappState={whatsappState}
                 lastTestResult={lastTestResult}
                 syncing={syncing}
@@ -1918,7 +2097,7 @@ export default function App() {
                 savingSettings={savingSettings}
                 onSaveSettings={handleSaveSettings}
                 onSyncNow={handleSyncNow}
-                onReconnectGmail={handleSignIn}
+                onReconnectGmail={() => void handleConnectGmail()}
                 onConnectWhatsApp={handleConnectWhatsApp}
                 onRefreshWhatsApp={handleRefreshWhatsApp}
                 onDisconnectWhatsApp={handleDisconnectWhatsApp}

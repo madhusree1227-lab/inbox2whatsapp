@@ -17,14 +17,14 @@ const children = WORKER_ONLY
       run('whatsapp-service/server.js', {
         HOST: '0.0.0.0',
         PORT,
-        NODE_OPTIONS: '--max-old-space-size=192',
+        NODE_OPTIONS: '--max-old-space-size=256',
       }),
     ]
   : [
       run('whatsapp-service/server.js', {
         HOST: '0.0.0.0',
         PORT: WORKER_PORT,
-        NODE_OPTIONS: '--max-old-space-size=192',
+        NODE_OPTIONS: '--max-old-space-size=256',
       }),
       run('build/server.mjs', {
         PORT,

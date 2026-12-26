@@ -1,10 +1,17 @@
-import { initializeApp } from 'firebase/app';
+import { getApps, initializeApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  inMemoryPersistence,
   onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   type User,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
@@ -12,19 +19,29 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 export const GMAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'] as const;
 
-const app = initializeApp(firebaseConfig);
+const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
-const provider = new GoogleAuthProvider();
-for (const scope of GMAIL_SCOPES) {
-  provider.addScope(scope);
-}
-provider.setCustomParameters({ prompt: 'select_account' });
+// Secondary isolated Firebase Auth instance used ONLY to obtain Gmail read-only OAuth tokens
+// without mutating the primary SaaS user session (auth.currentUser).
+const gmailOAuthApp =
+  getApps().find((a) => a.name === 'gmailOAuth') || initializeApp(firebaseConfig, 'gmailOAuth');
+const gmailAuth = getAuth(gmailOAuthApp);
+void setPersistence(gmailAuth, inMemoryPersistence).catch(() => {});
 
-// Keep Google OAuth access token strictly in JS memory — never localStorage/sessionStorage
-let isSigningIn = false;
-let cachedAccessToken: string | null = null;
+function createGmailGoogleProvider(): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  for (const scope of GMAIL_SCOPES) {
+    provider.addScope(scope);
+  }
+  provider.setCustomParameters({ prompt: 'select_account' });
+  return provider;
+}
+
+// Keep Google Gmail OAuth access token strictly in JS memory — never localStorage/sessionStorage/Firestore
+let cachedGmailAccessToken: string | null = null;
+let cachedGmailEmail: string | null = null;
 
 export enum OperationType {
   CREATE = 'create',
@@ -87,57 +104,153 @@ export async function testConnection(): Promise<boolean> {
       console.error('Please check your Firebase configuration — client appears offline.');
       return false;
     }
-    // A permission-denied response confirms Firestore is reachable and online
     return true;
   }
 }
 
 void testConnection();
 
-export function initAuth(
-  onAuthSuccess?: (user: User, accessToken: string) => void,
-  onNeedsReauth?: (user: User | null) => void
-) {
-  return onAuthStateChanged(auth, (user) => {
-    if (user) {
-      if (cachedAccessToken) {
-        onAuthSuccess?.(user, cachedAccessToken);
-      } else if (!isSigningIn) {
-        // User has a Firebase session from prior load, but OAuth access token isn't in memory
-        cachedAccessToken = null;
-        onNeedsReauth?.(user);
-      }
-    } else {
-      cachedAccessToken = null;
-      onNeedsReauth?.(null);
-    }
-  });
-}
-
-export async function googleSignIn(): Promise<{ user: User; accessToken: string }> {
-  isSigningIn = true;
-  try {
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Google sign-in completed, but Gmail access permission was not granted.');
-    }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: credential.accessToken };
-  } finally {
-    isSigningIn = false;
+export function formatFirebaseAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  switch (code) {
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Sign in or reset your password instead.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Invalid email address or password.';
+    case 'auth/weak-password':
+      return 'Choose a stronger password with at least 6 characters.';
+    case 'auth/invalid-email':
+      return 'Enter a valid email address.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a few minutes and try again.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in popup was closed before finishing.';
+    case 'auth/popup-blocked':
+      return 'Browser blocked the sign-in popup. Allow popups for this site and try again.';
+    case 'auth/operation-not-allowed':
+      return 'Email/Password authentication is not enabled yet in Firebase Console (Authentication → Sign-in method).';
+    case 'auth/user-disabled':
+      return 'This account has been disabled.';
+    default:
+      return err instanceof Error ? err.message : 'Authentication failed. Please try again.';
   }
 }
 
-export function getAccessToken(): string | null {
-  return cachedAccessToken;
+export function initAuth(onUserChanged: (user: User | null) => void) {
+  return onAuthStateChanged(auth, (user) => {
+    if (!user) {
+      cachedGmailAccessToken = null;
+      cachedGmailEmail = null;
+    }
+    onUserChanged(user);
+  });
 }
 
-export function clearAccessToken(): void {
-  cachedAccessToken = null;
+export async function getFirebaseIdToken(forceRefresh = false): Promise<string | null> {
+  if (!auth.currentUser) return null;
+  return auth.currentUser.getIdToken(forceRefresh);
+}
+
+export async function registerWithEmailPassword(
+  name: string,
+  email: string,
+  password: string
+): Promise<User> {
+  const cleanName = name.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+  if (cleanName) {
+    await updateProfile(cred.user, { displayName: cleanName.slice(0, 120) });
+  }
+  await sendEmailVerification(cred.user);
+  return cred.user;
+}
+
+export async function loginWithEmailPassword(email: string, password: string): Promise<User> {
+  const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+  return cred.user;
+}
+
+export async function resetPassword(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim().toLowerCase());
+}
+
+export async function resendVerificationEmail(): Promise<void> {
+  if (!auth.currentUser) {
+    throw new Error('Sign in first to resend the verification email.');
+  }
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function reloadCurrentUser(): Promise<{ user: User | null; emailVerified: boolean }> {
+  if (!auth.currentUser) {
+    return { user: null, emailVerified: false };
+  }
+  await auth.currentUser.reload();
+  if (auth.currentUser.emailVerified) {
+    await auth.currentUser.getIdToken(true);
+  }
+  return {
+    user: auth.currentUser,
+    emailVerified: Boolean(auth.currentUser.emailVerified),
+  };
+}
+
+export async function googleSignIn(): Promise<{
+  user: User;
+  gmailAccessToken: string | null;
+  gmailEmail: string | null;
+}> {
+  const result = await signInWithPopup(auth, createGmailGoogleProvider());
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const gmailAccessToken = credential?.accessToken || null;
+  const gmailEmail = result.user.email || null;
+  if (gmailAccessToken) {
+    cachedGmailAccessToken = gmailAccessToken;
+    cachedGmailEmail = gmailEmail;
+  }
+  return { user: result.user, gmailAccessToken, gmailEmail };
+}
+
+/**
+ * Connects or reconnects a Gmail inbox via Google OAuth using the isolated gmailOAuth app
+ * so the active Firebase SaaS account (including Email/Password users) is never overwritten.
+ */
+export async function connectGmailAccount(): Promise<{
+  gmailAccessToken: string;
+  gmailEmail: string;
+}> {
+  const result = await signInWithPopup(gmailAuth, createGmailGoogleProvider());
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken;
+  const email = result.user.email || '';
+  await signOut(gmailAuth).catch(() => {});
+  if (!accessToken) {
+    throw new Error('Google sign-in completed, but Gmail read-only permission was not granted.');
+  }
+  cachedGmailAccessToken = accessToken;
+  cachedGmailEmail = email;
+  return { gmailAccessToken: accessToken, gmailEmail: email };
+}
+
+export function getGmailAccessToken(): string | null {
+  return cachedGmailAccessToken;
+}
+
+export function getGmailConnectedEmail(): string | null {
+  return cachedGmailEmail;
+}
+
+export function clearGmailAccessToken(): void {
+  cachedGmailAccessToken = null;
+  cachedGmailEmail = null;
 }
 
 export async function logoutUser(): Promise<void> {
-  cachedAccessToken = null;
+  cachedGmailAccessToken = null;
+  cachedGmailEmail = null;
+  await signOut(gmailAuth).catch(() => {});
   await signOut(auth);
 }

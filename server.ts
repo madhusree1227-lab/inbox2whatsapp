@@ -1,8 +1,14 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import path from 'path';
 import { z } from 'zod';
+import {
+  requireGmailAccessToken,
+  VALID_USER_ID_RE,
+  verifyFirebaseAuth,
+  type AuthenticatedRequest,
+} from './server/auth';
 import { classifyEmailWithGemini, isGeminiConfigured, summarizeEmailWithGemini } from './server/gemini';
 import { fetchGmailMessagesBatch, fetchGmailProfile, fetchSingleGmailMessage, GmailAuthError } from './server/gmail';
 import {
@@ -11,6 +17,7 @@ import {
   getWhatsAppConfig,
   getWhatsAppQr,
   getWhatsAppStatus,
+  migrateLegacyWhatsAppSession,
   sendWhatsAppMessage,
 } from './server/whatsappProxy';
 import {
@@ -22,21 +29,14 @@ import {
   unregisterUserSubscription,
   validatePushSubscriptionInput,
 } from './server/pushService';
+import { validateRecipientPhone } from './src/utils/phone';
 import { isValidPushEndpointUrl } from './src/utils/pushNotifications';
-
-interface AuthenticatedRequest extends Request {
-  accessToken?: string;
-  googleUser?: {
-    uid: string;
-    email: string;
-  };
-}
 
 const app = express();
 const PORT = Number(process.env.PORT || process.env.APP_PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Trust reverse proxy headers in Cloud Run / AI Studio preview environments
+// Trust reverse proxy headers in Cloud Run / AI Studio preview / Railway environments
 app.set('trust proxy', 1);
 
 app.use(express.json({ limit: '512kb' }));
@@ -56,67 +56,54 @@ const apiLimiter = rateLimit({
   message: { error: 'Too many requests. Please wait a moment and try again.' },
 });
 
+const perUserKey = (req: AuthenticatedRequest) =>
+  req.authUser?.uid ? `uid:${req.authUser.uid}` : ipKeyGenerator(req.ip || '127.0.0.1');
+
+const aiUserLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 45,
+  keyGenerator: perUserKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'AI rate limit reached for your account. Please wait a minute and retry.' },
+});
+
+const whatsappUserLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  keyGenerator: perUserKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many WhatsApp requests for your account. Please wait a moment.' },
+});
+
+const pushUserLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  keyGenerator: perUserKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many push notification requests. Please wait a moment.' },
+});
+
 app.use('/api', apiLimiter);
 
-// Cache verified Google token info briefly in memory to avoid hammering tokeninfo endpoint
-const tokenInfoCache = new Map<string, { uid: string; email: string; expiresAt: number }>();
+// Track UIDs whose legacy Google sub WhatsApp sessions have already been checked in this server lifecycle
+const checkedLegacyMigrations = new Set<string>();
 
-async function verifyGoogleAccessToken(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Missing Authorization Bearer token. Please sign in with Google.' });
+async function maybeMigrateLegacyWhatsApp(req: AuthenticatedRequest): Promise<void> {
+  const user = req.authUser;
+  if (!user || !user.legacyGoogleSubIds.length || checkedLegacyMigrations.has(user.uid)) {
     return;
   }
-
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token || token.length < 20) {
-    res.status(401).json({ error: 'Invalid access token.' });
-    return;
+  if (checkedLegacyMigrations.size > 1000) {
+    checkedLegacyMigrations.clear();
   }
-
-  const cached = tokenInfoCache.get(token);
-  if (cached && cached.expiresAt > Date.now()) {
-    req.accessToken = token;
-    req.googleUser = { uid: cached.uid, email: cached.email };
-    next();
-    return;
-  }
-
-  try {
-    const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!infoRes.ok) {
-      res.status(401).json({ error: 'Google session expired or invalid. Please sign in again.' });
-      return;
-    }
-    const info = (await infoRes.json()) as { sub?: string; email?: string };
-    const uid = info.sub || '';
-    const email = info.email || '';
-    if (!uid || !email) {
-      res.status(401).json({ error: 'Could not verify Google account identity.' });
-      return;
-    }
-    // Bound cache size to avoid memory growth
-    if (tokenInfoCache.size > 500) {
-      tokenInfoCache.clear();
-    }
-    tokenInfoCache.set(token, { uid, email, expiresAt: Date.now() + 2 * 60 * 1000 });
-    req.accessToken = token;
-    req.googleUser = { uid, email };
-    next();
-  } catch {
-    res.status(502).json({ error: 'Failed to verify Google authorization token.' });
-  }
+  checkedLegacyMigrations.add(user.uid);
+  await migrateLegacyWhatsAppSession(user.uid, user.legacyGoogleSubIds);
 }
 
-// Derive WhatsApp session key strictly from the verified Google account ID
-function resolveWhatsAppUserId(req: AuthenticatedRequest): string {
-  const raw = (req.googleUser?.uid || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
-  return raw;
-}
-
-// --- Public Health Endpoint ---
+// --- Public Health Endpoints ---
 app.get('/api/health', (_req: Request, res: Response) => {
   const wa = getWhatsAppConfig();
   res.json({
@@ -136,28 +123,37 @@ app.get('/health', async (_req: Request, res: Response) => {
   res.status(ok ? 200 : 503).json({ ok });
 });
 
-// --- Gmail APIs (require verified Google OAuth Bearer token) ---
-app.get('/api/gmail/status', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const profile = await fetchGmailProfile(req.accessToken!);
-    res.json({
-      connected: true,
-      emailAddress: profile.emailAddress,
-      messagesTotal: profile.messagesTotal,
-      threadsTotal: profile.threadsTotal,
-      historyId: profile.historyId,
-    });
-  } catch (err) {
-    if (err instanceof GmailAuthError) {
-      res.status(err.status).json({ connected: false, error: err.message });
-      return;
+// --- Gmail APIs (require verified Firebase user + user's Gmail OAuth access token) ---
+app.get(
+  '/api/gmail/status',
+  verifyFirebaseAuth,
+  requireGmailAccessToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const profile = await fetchGmailProfile(req.gmailAccessToken!);
+      res.json({
+        connected: true,
+        emailAddress: profile.emailAddress,
+        messagesTotal: profile.messagesTotal,
+        threadsTotal: profile.threadsTotal,
+        historyId: profile.historyId,
+      });
+    } catch (err) {
+      if (err instanceof GmailAuthError) {
+        res.status(401).json({
+          connected: false,
+          code: 'GMAIL_TOKEN_EXPIRED',
+          error: err.message,
+        });
+        return;
+      }
+      res.status(502).json({
+        connected: false,
+        error: err instanceof Error ? err.message : 'Unable to fetch Gmail profile.',
+      });
     }
-    res.status(502).json({
-      connected: false,
-      error: err instanceof Error ? err.message : 'Unable to fetch Gmail profile.',
-    });
   }
-});
+);
 
 const syncSchema = z.object({
   historyId: z.string().max(128).optional(),
@@ -166,72 +162,100 @@ const syncSchema = z.object({
   forceFullSync: z.boolean().optional(),
 });
 
-app.post('/api/gmail/sync', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const parsedBody = syncSchema.safeParse(req.body || {});
-  if (!parsedBody.success) {
-    res.status(400).json({ error: 'Invalid sync request parameters.' });
-    return;
-  }
-
-  try {
-    const result = await fetchGmailMessagesBatch(req.accessToken!, parsedBody.data);
-    res.json({
-      emailAddress: result.profile.emailAddress,
-      messagesTotal: result.profile.messagesTotal,
-      historyId: result.historyId,
-      syncMode: result.syncMode,
-      candidateCount: result.candidateCount,
-      fetchedCount: result.messages.length,
-      skippedCount: result.skippedCount,
-      failedCount: result.failedCount,
-      apiErrors: result.apiErrors,
-      syncedAt: new Date().toISOString(),
-      messages: result.messages,
-    });
-  } catch (err) {
-    if (err instanceof GmailAuthError) {
-      res.status(err.status).json({ error: err.message });
+app.post(
+  '/api/gmail/sync',
+  verifyFirebaseAuth,
+  requireGmailAccessToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsedBody = syncSchema.safeParse(req.body || {});
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid sync request parameters.' });
       return;
     }
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Failed to synchronize Gmail inbox.',
-    });
-  }
-});
 
-app.get('/api/gmail/emails', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const maxResults = Math.max(1, Math.min(50, Number(req.query.maxResults) || 20));
-  try {
-    const result = await fetchGmailMessagesBatch(req.accessToken!, { maxResults });
-    res.json({
-      emailAddress: result.profile.emailAddress,
-      historyId: result.historyId,
-      messages: result.messages,
-    });
-  } catch (err) {
-    if (err instanceof GmailAuthError) {
-      res.status(err.status).json({ error: err.message });
+    try {
+      const result = await fetchGmailMessagesBatch(req.gmailAccessToken!, parsedBody.data);
+      res.json({
+        emailAddress: result.profile.emailAddress,
+        messagesTotal: result.profile.messagesTotal,
+        historyId: result.historyId,
+        syncMode: result.syncMode,
+        candidateCount: result.candidateCount,
+        fetchedCount: result.messages.length,
+        skippedCount: result.skippedCount,
+        failedCount: result.failedCount,
+        apiErrors: result.apiErrors,
+        syncedAt: new Date().toISOString(),
+        messages: result.messages,
+      });
+    } catch (err) {
+      if (err instanceof GmailAuthError) {
+        res.status(401).json({
+          code: 'GMAIL_TOKEN_EXPIRED',
+          error: err.message,
+        });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to synchronize Gmail inbox.',
+      });
+    }
+  }
+);
+
+app.get(
+  '/api/gmail/emails',
+  verifyFirebaseAuth,
+  requireGmailAccessToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const maxResults = Math.max(1, Math.min(50, Number(req.query.maxResults) || 20));
+    try {
+      const result = await fetchGmailMessagesBatch(req.gmailAccessToken!, { maxResults });
+      res.json({
+        emailAddress: result.profile.emailAddress,
+        historyId: result.historyId,
+        messages: result.messages,
+      });
+    } catch (err) {
+      if (err instanceof GmailAuthError) {
+        res.status(401).json({
+          code: 'GMAIL_TOKEN_EXPIRED',
+          error: err.message,
+        });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to read Gmail emails.' });
+    }
+  }
+);
+
+app.get(
+  '/api/gmail/emails/:id',
+  verifyFirebaseAuth,
+  requireGmailAccessToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const messageId = String(req.params.id || '').trim();
+    if (!VALID_USER_ID_RE.test(messageId)) {
+      res.status(400).json({ error: 'Invalid Gmail message ID.' });
       return;
     }
-    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to read Gmail emails.' });
-  }
-});
-
-app.get('/api/gmail/emails/:id', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const messageId = String(req.params.id || '');
-    const message = await fetchSingleGmailMessage(req.accessToken!, messageId);
-    res.json({ message });
-  } catch (err) {
-    if (err instanceof GmailAuthError) {
-      res.status(err.status).json({ error: err.message });
-      return;
+    try {
+      const message = await fetchSingleGmailMessage(req.gmailAccessToken!, messageId);
+      res.json({ message });
+    } catch (err) {
+      if (err instanceof GmailAuthError) {
+        res.status(401).json({
+          code: 'GMAIL_TOKEN_EXPIRED',
+          error: err.message,
+        });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to read Gmail message.' });
     }
-    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to read Gmail message.' });
   }
-});
+);
 
-// --- AI APIs (server-side Gemini via Interactions API) ---
+// --- AI APIs (server-side Gemini via Interactions API, scoped by authenticated user) ---
 const classifySchema = z.object({
   sender: z.string().max(200),
   senderEmail: z.string().max(254),
@@ -257,21 +281,26 @@ const classifySchema = z.object({
   correctionHints: z.array(z.string().max(250)).max(30).optional(),
 });
 
-app.post('/api/ai/classify', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const parsed = classifySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid email payload for AI classification.' });
-    return;
+app.post(
+  '/api/ai/classify',
+  verifyFirebaseAuth,
+  aiUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = classifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid email payload for AI classification.' });
+      return;
+    }
+    try {
+      const result = await classifyEmailWithGemini(parsed.data);
+      res.json({ result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gemini classification failed.';
+      const status = message.includes('not configured') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
   }
-  try {
-    const result = await classifyEmailWithGemini(parsed.data);
-    res.json({ result });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Gemini classification failed.';
-    const status = message.includes('not configured') ? 503 : 502;
-    res.status(status).json({ error: message });
-  }
-});
+);
 
 const summarizeSchema = z.object({
   sender: z.string().max(200),
@@ -280,96 +309,134 @@ const summarizeSchema = z.object({
   length: z.enum(['short', 'medium', 'detailed']).default('short'),
 });
 
-app.post('/api/ai/summarize', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const parsed = summarizeSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid payload for AI summarization.' });
-    return;
+app.post(
+  '/api/ai/summarize',
+  verifyFirebaseAuth,
+  aiUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = summarizeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid payload for AI summarization.' });
+      return;
+    }
+    try {
+      const summary = await summarizeEmailWithGemini(parsed.data);
+      res.json({ summary });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gemini summarization failed.';
+      const status = message.includes('not configured') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
   }
-  try {
-    const summary = await summarizeEmailWithGemini(parsed.data);
-    res.json({ summary });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Gemini summarization failed.';
-    const status = message.includes('not configured') ? 503 : 502;
-    res.status(status).json({ error: message });
-  }
-});
+);
 
-// --- Personal WhatsApp Web APIs (proxied to persistent whatsapp-service/) ---
-app.post('/api/whatsapp/connect', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+// --- Personal WhatsApp Web APIs (strictly scoped by req.authUser.uid) ---
+app.post(
+  '/api/whatsapp/connect',
+  verifyFirebaseAuth,
+  whatsappUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    await maybeMigrateLegacyWhatsApp(req);
+    const state = await connectWhatsApp(req.authUser!.uid);
+    res.json(state);
   }
-  const state = await connectWhatsApp(userId);
-  res.json(state);
-});
+);
 
-app.get('/api/whatsapp/status', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+app.get(
+  '/api/whatsapp/status',
+  verifyFirebaseAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    await maybeMigrateLegacyWhatsApp(req);
+    const state = await getWhatsAppStatus(req.authUser!.uid);
+    res.json(state);
   }
-  const state = await getWhatsAppStatus(userId);
-  res.json(state);
-});
+);
 
-app.get('/api/whatsapp/qr', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+app.get(
+  '/api/whatsapp/qr',
+  verifyFirebaseAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    await maybeMigrateLegacyWhatsApp(req);
+    const qr = await getWhatsAppQr(req.authUser!.uid);
+    res.json(qr);
   }
-  const qr = await getWhatsAppQr(userId);
-  res.json(qr);
-});
+);
 
-app.post('/api/whatsapp/disconnect', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+app.post(
+  '/api/whatsapp/disconnect',
+  verifyFirebaseAuth,
+  whatsappUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const logout = Boolean((req.body as { logout?: boolean } | undefined)?.logout);
+    const state = await disconnectWhatsApp(req.authUser!.uid, logout);
+    res.json(state);
   }
-  const logout = Boolean((req.body as { logout?: boolean } | undefined)?.logout);
-  const state = await disconnectWhatsApp(userId, logout);
-  res.json(state);
-});
+);
 
 const sendMessageSchema = z.object({
   recipientPhone: z.string().max(40).optional(),
-  message: z.string().min(1).max(4000),
+  message: z.string().trim().min(1).max(4000),
 });
 
-app.post('/api/whatsapp/send', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const parsed = sendMessageSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid WhatsApp message payload.' });
-    return;
+app.post(
+  '/api/whatsapp/send',
+  verifyFirebaseAuth,
+  whatsappUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = sendMessageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ confirmed: false, status: 'failed', error: 'Invalid WhatsApp message payload.' });
+      return;
+    }
+
+    const phoneCheck = validateRecipientPhone(parsed.data.recipientPhone);
+    if (!phoneCheck.valid) {
+      res.status(400).json({ confirmed: false, status: 'failed', error: phoneCheck.error || 'Invalid phone number.' });
+      return;
+    }
+
+    const result = await sendWhatsAppMessage(req.authUser!.uid, {
+      recipientPhone: phoneCheck.normalized,
+      message: parsed.data.message,
+    });
+    const statusCode = result.confirmed ? 200 : result.status === 'unknown' ? 202 : 503;
+    res.status(statusCode).json(result);
   }
-  const result = await sendWhatsAppMessage(resolveWhatsAppUserId(req), parsed.data);
-  const statusCode = result.confirmed ? 200 : result.status === 'unknown' ? 202 : 503;
-  res.status(statusCode).json(result);
+);
+
+const testMessageSchema = z.object({
+  recipientPhone: z.string().max(40).optional(),
 });
 
-app.post('/api/whatsapp/test-message', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const recipientPhone =
-    typeof (req.body as { recipientPhone?: unknown })?.recipientPhone === 'string'
-      ? String((req.body as { recipientPhone?: string }).recipientPhone).slice(0, 40)
-      : '';
-  const result = await sendWhatsAppMessage(resolveWhatsAppUserId(req), {
-    recipientPhone,
-    message:
-      'inBox2Whatsapp – Test Connection Alert\n\nYour personal WhatsApp Web session is connected and ready to receive important email notifications.\n\nTime: ' +
-      new Date().toLocaleString('en-US'),
-  });
-  const statusCode = result.confirmed ? 200 : result.status === 'unknown' ? 202 : 503;
-  res.status(statusCode).json(result);
-});
+app.post(
+  '/api/whatsapp/test-message',
+  verifyFirebaseAuth,
+  whatsappUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = testMessageSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ confirmed: false, status: 'failed', error: 'Invalid recipient phone format.' });
+      return;
+    }
 
-// --- Web Push (VAPID) APIs (require verified Google OAuth Bearer token) ---
+    const phoneCheck = validateRecipientPhone(parsed.data.recipientPhone);
+    if (!phoneCheck.valid) {
+      res.status(400).json({ confirmed: false, status: 'failed', error: phoneCheck.error || 'Invalid phone number.' });
+      return;
+    }
+
+    const result = await sendWhatsAppMessage(req.authUser!.uid, {
+      recipientPhone: phoneCheck.normalized,
+      message:
+        'inBox2Whatsapp – Test Connection Alert\n\nYour personal WhatsApp Web session is connected and ready to receive important email notifications.\n\nTime: ' +
+        new Date().toLocaleString('en-US'),
+    });
+    const statusCode = result.confirmed ? 200 : result.status === 'unknown' ? 202 : 503;
+    res.status(statusCode).json(result);
+  }
+);
+
+// --- Web Push (VAPID) APIs (strictly scoped by req.authUser.uid) ---
 const pushSubSchema = z.object({
   endpoint: z.string().min(12).max(2048),
   keys: z.object({
@@ -379,58 +446,66 @@ const pushSubSchema = z.object({
   platform: z.string().max(64).optional(),
 });
 
-app.get('/api/push/public-key', verifyGoogleAccessToken, (_req: AuthenticatedRequest, res: Response) => {
+app.get('/api/push/public-key', verifyFirebaseAuth, (_req: AuthenticatedRequest, res: Response) => {
   res.json(getPublicVapidConfig());
 });
 
-app.post('/api/push/subscribe', verifyGoogleAccessToken, (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+app.post(
+  '/api/push/subscribe',
+  verifyFirebaseAuth,
+  pushUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.uid;
+    const parsed = pushSubSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid push subscription payload.' });
+      return;
+    }
+    const validated = validatePushSubscriptionInput(parsed.data);
+    if (!validated) {
+      res.status(400).json({ error: 'Push subscription endpoint must be a valid HTTPS URL.' });
+      return;
+    }
+    registerUserSubscription(userId, validated);
+    res.json({ ok: true, registered: true });
   }
-  const parsed = pushSubSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid push subscription payload.' });
-    return;
-  }
-  const validated = validatePushSubscriptionInput(parsed.data);
-  if (!validated) {
-    res.status(400).json({ error: 'Push subscription endpoint must be a valid HTTPS URL.' });
-    return;
-  }
-  registerUserSubscription(userId, validated);
-  res.json({ ok: true, registered: true });
-});
+);
 
-app.post('/api/push/sync-subscriptions', verifyGoogleAccessToken, (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+app.post(
+  '/api/push/sync-subscriptions',
+  verifyFirebaseAuth,
+  pushUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.uid;
+    const rawList = Array.isArray((req.body as { subscriptions?: unknown })?.subscriptions)
+      ? (req.body as { subscriptions: unknown[] }).subscriptions.slice(0, 10)
+      : [];
+    const valid = rawList
+      .map((item) => validatePushSubscriptionInput(item))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
+    syncUserSubscriptions(userId, valid);
+    res.json({ ok: true, syncedCount: valid.length });
   }
-  const rawList = Array.isArray((req.body as { subscriptions?: unknown })?.subscriptions)
-    ? ((req.body as { subscriptions: unknown[] }).subscriptions).slice(0, 10)
-    : [];
-  const valid = rawList
-    .map((item) => validatePushSubscriptionInput(item))
-    .filter((item): item is NonNullable<typeof item> => Boolean(item));
-  syncUserSubscriptions(userId, valid);
-  res.json({ ok: true, syncedCount: valid.length });
-});
+);
 
-app.post('/api/push/unsubscribe', verifyGoogleAccessToken, (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  const endpoint = typeof (req.body as { endpoint?: unknown })?.endpoint === 'string'
-    ? String((req.body as { endpoint: string }).endpoint)
-    : '';
-  if (!userId || !isValidPushEndpointUrl(endpoint)) {
-    res.status(400).json({ error: 'Invalid subscription endpoint.' });
-    return;
+app.post(
+  '/api/push/unsubscribe',
+  verifyFirebaseAuth,
+  pushUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.uid;
+    const endpoint =
+      typeof (req.body as { endpoint?: unknown })?.endpoint === 'string'
+        ? String((req.body as { endpoint: string }).endpoint)
+        : '';
+    if (!isValidPushEndpointUrl(endpoint)) {
+      res.status(400).json({ error: 'Invalid subscription endpoint.' });
+      return;
+    }
+    const removed = unregisterUserSubscription(userId, endpoint);
+    res.json({ ok: true, removed });
   }
-  const removed = unregisterUserSubscription(userId, endpoint);
-  res.json({ ok: true, removed });
-});
+);
 
 const pushDispatchSchema = z.object({
   emailId: z.string().min(1).max(128),
@@ -443,80 +518,87 @@ const pushDispatchSchema = z.object({
   subscriptions: z.array(pushSubSchema).max(10).optional(),
 });
 
-app.post('/api/push/dispatch', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
-  }
-  const parsed = pushDispatchSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid push notification payload.' });
-    return;
-  }
-  const d = parsed.data;
-  const receivedAt = d.receivedAt || new Date().toISOString();
-  const timeLabel = Number.isNaN(new Date(receivedAt).getTime())
-    ? 'Just now'
-    : new Date(receivedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const prefix = d.priority === 'CRITICAL' ? 'CRITICAL' : d.priority === 'IMPORTANT' ? 'Important' : 'New Email';
-  const validSubs = (d.subscriptions || [])
-    .map((s) => validatePushSubscriptionInput(s))
-    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+app.post(
+  '/api/push/dispatch',
+  verifyFirebaseAuth,
+  pushUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.uid;
+    const parsed = pushDispatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid push notification payload.' });
+      return;
+    }
+    const d = parsed.data;
+    const receivedAt = d.receivedAt || new Date().toISOString();
+    const timeLabel = Number.isNaN(new Date(receivedAt).getTime())
+      ? 'Just now'
+      : new Date(receivedAt).toLocaleString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+    const prefix = d.priority === 'CRITICAL' ? 'CRITICAL' : d.priority === 'IMPORTANT' ? 'Important' : 'New Email';
+    const validSubs = (d.subscriptions || [])
+      .map((s) => validatePushSubscriptionInput(s))
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
 
-  const result = await sendWebPushToUser(
-    userId,
-    {
-      title: `${prefix}: ${d.subject}`.slice(0, 140),
-      body: [`From: ${d.sender}`, d.preview, timeLabel].filter(Boolean).join('\n').slice(0, 280),
-      priority: d.priority,
-      sender: d.sender,
-      subject: d.subject,
-      preview: d.preview,
-      receivedAt,
-      emailId: d.emailId,
-      gmailMessageId: d.gmailMessageId,
-      tag: `inbox2wa-${d.gmailMessageId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`,
-      url: `/?openEmail=${encodeURIComponent(d.emailId)}`,
-    },
-    { dedupKey: d.gmailMessageId, subscriptions: validSubs }
-  );
-  res.status(result.ok || result.status === 'skipped' ? 200 : result.status === 'unconfigured' ? 503 : 200).json(result);
-});
-
-app.post('/api/push/test', verifyGoogleAccessToken, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = resolveWhatsAppUserId(req);
-  if (!userId) {
-    res.status(401).json({ error: 'Unable to determine authenticated Google user ID.' });
-    return;
+    const result = await sendWebPushToUser(
+      userId,
+      {
+        title: `${prefix}: ${d.subject}`.slice(0, 140),
+        body: [`From: ${d.sender}`, d.preview, timeLabel].filter(Boolean).join('\n').slice(0, 280),
+        priority: d.priority,
+        sender: d.sender,
+        subject: d.subject,
+        preview: d.preview,
+        receivedAt,
+        emailId: d.emailId,
+        gmailMessageId: d.gmailMessageId,
+        tag: `inbox2wa-${d.gmailMessageId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`,
+        url: `/?openEmail=${encodeURIComponent(d.emailId)}`,
+      },
+      { dedupKey: d.gmailMessageId, subscriptions: validSubs }
+    );
+    res.status(result.status === 'unconfigured' ? 503 : 200).json(result);
   }
-  const rawSubs = Array.isArray((req.body as { subscriptions?: unknown })?.subscriptions)
-    ? ((req.body as { subscriptions: unknown[] }).subscriptions).slice(0, 10)
-    : [];
-  const validSubs = rawSubs
-    .map((s) => validatePushSubscriptionInput(s))
-    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+);
 
-  const now = new Date().toISOString();
-  const result = await sendWebPushToUser(
-    userId,
-    {
-      title: 'inBox2Whatsapp Test Alert',
-      body: `From: inBox2Whatsapp\nPush notifications are active on this device.\n${new Date(now).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`,
-      priority: 'IMPORTANT',
-      sender: 'inBox2Whatsapp',
-      subject: 'Test Push Notification',
-      preview: 'Push notifications are active on this device.',
-      receivedAt: now,
-      emailId: '',
-      gmailMessageId: `test-${Date.now()}`,
-      tag: 'inbox2wa-test-alert',
-      url: '/',
-    },
-    { subscriptions: validSubs, isTest: true }
-  );
-  res.status(result.status === 'unconfigured' ? 503 : 200).json(result);
-});
+app.post(
+  '/api/push/test',
+  verifyFirebaseAuth,
+  pushUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.uid;
+    const rawSubs = Array.isArray((req.body as { subscriptions?: unknown })?.subscriptions)
+      ? (req.body as { subscriptions: unknown[] }).subscriptions.slice(0, 10)
+      : [];
+    const validSubs = rawSubs
+      .map((s) => validatePushSubscriptionInput(s))
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+    const now = new Date().toISOString();
+    const result = await sendWebPushToUser(
+      userId,
+      {
+        title: 'inBox2Whatsapp Test Alert',
+        body: `From: inBox2Whatsapp\nPush notifications are active on this device.\n${new Date(now).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`,
+        priority: 'IMPORTANT',
+        sender: 'inBox2Whatsapp',
+        subject: 'Test Push Notification',
+        preview: 'Push notifications are active on this device.',
+        receivedAt: now,
+        emailId: '',
+        gmailMessageId: `test-${Date.now()}`,
+        tag: 'inbox2wa-test-alert',
+        url: '/',
+      },
+      { subscriptions: validSubs, isTest: true }
+    );
+    res.status(result.status === 'unconfigured' ? 503 : 200).json(result);
+  }
+);
 
 // Unknown API routes return clean JSON 404
 app.use('/api', (_req: Request, res: Response) => {

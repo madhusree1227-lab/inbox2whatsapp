@@ -25,8 +25,13 @@ const parsedPort = Number(process.env.PORT);
 const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 8080;
 // start.mjs binds the worker to WORKER_PORT when sharing a container with the web app.
 const HOST = (process.env.HOST || '').trim() || '0.0.0.0';
-const rawMaxSessions = Number(process.env.MAX_SESSIONS || 1);
-const MAX_SESSIONS = Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1 ? Math.floor(rawMaxSessions) : 1;
+const rawMaxSessions = Number(process.env.MAX_SESSIONS || 5);
+const MAX_SESSIONS = Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1 ? Math.floor(rawMaxSessions) : 5;
+const rawMaxConcurrentLaunches = Number(process.env.MAX_CONCURRENT_LAUNCHES || 2);
+const MAX_CONCURRENT_LAUNCHES = Math.max(
+  1,
+  Math.min(MAX_SESSIONS, Number.isFinite(rawMaxConcurrentLaunches) ? Math.floor(rawMaxConcurrentLaunches) : 2)
+);
 const SESSION_DIR = path.resolve(
   process.env.SESSION_DIR ||
     process.env.WHATSAPP_SESSION_DIR ||
@@ -34,6 +39,7 @@ const SESSION_DIR = path.resolve(
       ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'sessions')
       : path.join(__dirname, '.sessions')),
 );
+const RUNTIME_BASE_DIR = path.resolve(process.env.WA_RUNTIME_DIR || '/tmp/wa-runtime');
 const QR_TTL_MS = 60 * 1000;
 const QR_MAX_RETRIES = 6; // an unscanned browser is closed after a few minutes
 const rawMaxReconnects = Number(process.env.MAX_RECONNECTS || 5);
@@ -55,9 +61,8 @@ const AUTH_TIMEOUT_MS =
 const rawChromeOldSpace = Number(process.env.CHROME_MAX_OLD_SPACE_MB || 448);
 const CHROME_MAX_OLD_SPACE_MB =
   Number.isFinite(rawChromeOldSpace) && rawChromeOldSpace >= 256 ? Math.floor(rawChromeOldSpace) : 448;
-const CACHE_DIR = process.env.XDG_CACHE_HOME || '/tmp/.cache';
-const CONFIG_DIR = process.env.XDG_CONFIG_HOME || '/tmp/.config';
-for (const dir of [CACHE_DIR, CONFIG_DIR]) {
+
+for (const dir of [SESSION_DIR, RUNTIME_BASE_DIR]) {
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch {
@@ -73,18 +78,59 @@ function readPackageVersion(pkgName) {
   }
 }
 
-fs.mkdirSync(SESSION_DIR, { recursive: true, mode: 0o700 });
-
 /** @type {Map<string, any>} */
 const sessions = new Map();
 const locks = new Map();
+let activeLaunches = 0;
+const launchWaitQueue = [];
 let shuttingDown = false;
 
-const profileDir = (userId) => path.join(SESSION_DIR, `session-${userId}`);
+function confinedSessionPath(fileName) {
+  const resolved = path.resolve(SESSION_DIR, fileName);
+  if (!resolved.startsWith(SESSION_DIR + path.sep)) {
+    throw new Error('Resolved path escapes SESSION_DIR.');
+  }
+  return resolved;
+}
+
+const profileDir = (userId) => confinedSessionPath(`session-${userId}`);
 // Present while a linked account should be reconnected after a restart.
-const markerFile = (userId) => path.join(SESSION_DIR, `active-${userId}`);
+const markerFile = (userId) => confinedSessionPath(`active-${userId}`);
+const metaFile = (userId) => confinedSessionPath(`meta-${userId}.json`);
+const userRuntimeDir = (userId) => {
+  const resolved = path.resolve(RUNTIME_BASE_DIR, userId);
+  if (!resolved.startsWith(RUNTIME_BASE_DIR + path.sep)) {
+    throw new Error('Resolved runtime path escapes RUNTIME_BASE_DIR.');
+  }
+  return resolved;
+};
+
+function readUserMeta(userId) {
+  try {
+    const raw = fs.readFileSync(metaFile(userId), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.userId !== userId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeUserMeta(userId, patch) {
+  try {
+    const current = readUserMeta(userId) || { userId };
+    const next = { ...current, ...patch, userId };
+    const target = metaFile(userId);
+    const tmp = `${target}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  } catch {
+    // Non-fatal metadata persistence error
+  }
+}
+
 const forget = (userId) => fs.rmSync(markerFile(userId), { force: true });
-const runningCount = () => [...sessions.values()].filter((s) => s.client).length;
+const runningCount = () => [...sessions.values()].filter((s) => s.client && !s.closed).length;
 const log = (userId, text) => {
   // A short hash keeps account ids out of the logs.
   const tag = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 8);
@@ -98,6 +144,21 @@ function withLock(userId, task) {
   locks.set(userId, tail);
   tail.then(() => locks.get(userId) === tail && locks.delete(userId));
   return run;
+}
+
+/** Bounds simultaneous Chromium launches so concurrent user connects do not spike CPU/RAM. */
+async function withLaunchSlot(fn) {
+  if (activeLaunches >= MAX_CONCURRENT_LAUNCHES) {
+    await new Promise((resolve) => launchWaitQueue.push(resolve));
+  }
+  activeLaunches += 1;
+  try {
+    return await fn();
+  } finally {
+    activeLaunches -= 1;
+    const next = launchWaitQueue.shift();
+    if (next) next();
+  }
 }
 
 function update(session, status, message, error = null) {
@@ -466,6 +527,11 @@ async function close(session, { keepRestarting = false } = {}) {
   session.closingPromise = destroyClient(client, session.initialized, session.userId, session).finally(() => {
     session.client = null;
     session.closingPromise = null;
+    try {
+      fs.rmSync(userRuntimeDir(session.userId), { recursive: true, force: true });
+    } catch {
+      // Ignore runtime cleanup failure
+    }
   });
   return session.closingPromise;
 }
@@ -635,6 +701,7 @@ function start(userId, attempts = 0) {
     teardownExpected: false,
     processDiagAttached: false,
     launchOomKill: launchCg?.oomKill ?? null,
+    launchStartedAt,
     restarting: false,
     restartingSince: null,
     closingPromise: null,
@@ -647,7 +714,7 @@ function start(userId, attempts = 0) {
     accountName: null,
     accountPhone: null,
     connectedAt: null,
-    lastActiveAt: null,
+    lastActiveAt: new Date().toISOString(),
     waState: null,
     sendInFlight: false,
     sendInFlightStartedAt: null,
@@ -655,6 +722,7 @@ function start(userId, attempts = 0) {
     pageErrorCount: 0,
   };
   sessions.set(userId, session);
+  writeUserMeta(userId, { hibernated: false });
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
   log(
     userId,
@@ -664,6 +732,18 @@ function start(userId, attempts = 0) {
   // Chromium lock files left on the volume by a killed container block startup.
   for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
     fs.rmSync(path.join(profileDir(userId), name), { force: true });
+  }
+
+  // Isolate XDG cache/config per user so concurrent Chromium processes never share temp dirs.
+  const rtBase = userRuntimeDir(userId);
+  const userCacheDir = path.join(rtBase, 'cache');
+  const userConfigDir = path.join(rtBase, 'config');
+  for (const dir of [userCacheDir, userConfigDir]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch {
+      // Non-fatal
+    }
   }
 
   const client = new Client({
@@ -678,8 +758,8 @@ function start(userId, attempts = 0) {
       protocolTimeout: PUPPETEER_PROTOCOL_TIMEOUT_MS,
       env: {
         ...process.env,
-        XDG_CACHE_HOME: CACHE_DIR,
-        XDG_CONFIG_HOME: CONFIG_DIR,
+        XDG_CACHE_HOME: userCacheDir,
+        XDG_CONFIG_HOME: userConfigDir,
       },
       args: buildChromiumArgs(isLowMemContainer),
       handleSIGINT: false,
@@ -753,6 +833,13 @@ function start(userId, attempts = 0) {
     session.accountName = client.info?.pushname || 'Personal WhatsApp';
     session.accountPhone = client.info?.wid?.user ? `+${client.info.wid.user}` : null;
     session.connectedAt = session.lastActiveAt = new Date().toISOString();
+    writeUserMeta(userId, {
+      accountName: session.accountName,
+      accountPhone: session.accountPhone,
+      connectedAt: session.connectedAt,
+      lastActiveAt: session.lastActiveAt,
+      hibernated: false,
+    });
     const pid = client.pupBrowser?.process?.()?.pid ?? 'unknown';
     Promise.resolve(client.pupBrowser?.version?.())
       .catch(() => 'unknown')
@@ -803,8 +890,12 @@ function start(userId, attempts = 0) {
     end(session, 'error', 'Could not run the WhatsApp Web session.', formatSessionError(err));
   };
 
-  session.initialized = client.initialize().then(
+  session.initialized = withLaunchSlot(() => {
+    if (session.closed) return Promise.resolve();
+    return client.initialize();
+  }).then(
     () => {
+      if (session.closed) return;
       attachProcessDiagnostics(session, client);
       log(userId, `post_init_diag elapsedMs=${Date.now() - launchStartedAt} ${getRuntimeDiag()}`);
       client.pupBrowser?.once('disconnected', () => {
@@ -860,20 +951,29 @@ function start(userId, attempts = 0) {
   return session;
 }
 
-function view(session) {
+function view(session, userId) {
   if (!session) {
+    const persistedProfile = userId ? fs.existsSync(profileDir(userId)) && fs.existsSync(markerFile(userId)) : false;
+    const meta = userId ? readUserMeta(userId) : null;
+    const hibernated = Boolean(persistedProfile && meta?.hibernated);
     return {
       status: 'disconnected',
+      hibernated,
+      hasPersistedSession: persistedProfile,
       restarting: false,
       stable: false,
       restartAttempt: 0,
       qrCodeDataUrl: null,
       qrExpiresAt: null,
-      accountName: null,
-      accountPhone: null,
-      connectedAt: null,
-      lastActiveAt: null,
-      message: 'WhatsApp Web is not connected.',
+      accountName: persistedProfile ? meta?.accountName || null : null,
+      accountPhone: persistedProfile ? meta?.accountPhone || null : null,
+      connectedAt: persistedProfile ? meta?.connectedAt || null : null,
+      lastActiveAt: meta?.lastActiveAt || null,
+      message: hibernated
+        ? 'Your WhatsApp session was paused to free worker memory. Click Connect to resume instantly without scanning QR again.'
+        : persistedProfile
+        ? 'Saved WhatsApp session found on disk. Click Connect to resume.'
+        : 'WhatsApp Web is not connected.',
       error: null,
     };
   }
@@ -885,6 +985,8 @@ function view(session) {
     : 0;
   return {
     status: effectiveStatus,
+    hibernated: false,
+    hasPersistedSession: fs.existsSync(profileDir(session.userId)),
     restarting: Boolean(session.restarting),
     stable: Boolean(session.stable && connected),
     restartAttempt: session.attempts || 0,
@@ -899,6 +1001,49 @@ function view(session) {
       : session.message,
     error: session.error,
   };
+}
+
+/**
+ * Selects and hibernates the least-recently-active idle session when MAX_SESSIONS is reached,
+ * closing Chromium while preserving LocalAuth files and the active marker for quick resume.
+ */
+async function hibernateIdleSessionIfNeeded(requestingUserId) {
+  if (runningCount() < MAX_SESSIONS) return true;
+
+  const now = Date.now();
+  const candidates = [...sessions.values()]
+    .filter((s) => {
+      if (s.userId === requestingUserId) return false;
+      if (!s.client || s.closed || s.closingPromise) return false;
+      if (s.sendInFlight) return false;
+      if (s.status === 'qr_ready') return false;
+      if (s.status === 'connecting' && now - (s.launchStartedAt || now) < 90000) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const ta = new Date(a.lastActiveAt || a.connectedAt || 0).getTime();
+      const tb = new Date(b.lastActiveAt || b.connectedAt || 0).getTime();
+      return ta - tb;
+    });
+
+  for (const victim of candidates) {
+    if (runningCount() < MAX_SESSIONS) return true;
+    await withLock(victim.userId, async () => {
+      if (sessions.get(victim.userId) !== victim || victim.closed || victim.sendInFlight) return;
+      log(victim.userId, 'hibernating_idle_session_for_capacity');
+      writeUserMeta(victim.userId, {
+        accountName: victim.accountName,
+        accountPhone: victim.accountPhone,
+        connectedAt: victim.connectedAt,
+        lastActiveAt: victim.lastActiveAt,
+        hibernated: true,
+      });
+      await close(victim);
+      sessions.delete(victim.userId);
+    });
+  }
+
+  return runningCount() < MAX_SESSIONS;
 }
 
 const app = express();
@@ -925,19 +1070,38 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '32kb' }));
 
-// The main app derives userId from a verified Google account before calling.
+// The main app derives userId from a verified Firebase Auth UID before calling.
+// Enforce strict identity agreement across header, query, and body to prevent cross-user leaks.
 app.use('/internal/whatsapp', (req, res, next) => {
-  const userId = req.body?.userId || req.query?.userId || req.get('x-user-id');
-  if (typeof userId !== 'string' || !USER_ID.test(userId)) {
-    console.warn(`[http 400] ${req.method} ${req.originalUrl}: missing or invalid userId`);
-    return res.status(400).json({ error: 'Missing or invalid userId.' });
+  const headerId = typeof req.get('x-user-id') === 'string' ? req.get('x-user-id').trim() : '';
+  const bodyId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+  const queryId = typeof req.query?.userId === 'string' ? req.query.userId.trim() : '';
+
+  const provided = [headerId, bodyId, queryId].filter(Boolean);
+  if (provided.length === 0) {
+    console.warn(`[http 400] ${req.method} ${req.originalUrl}: missing userId`);
+    return res.status(400).json({ error: 'Missing userId.' });
   }
-  req.userId = userId;
+
+  for (const id of provided) {
+    if (!USER_ID.test(id)) {
+      console.warn(`[http 400] ${req.method} ${req.originalUrl}: invalid userId format`);
+      return res.status(400).json({ error: 'Invalid userId.' });
+    }
+  }
+
+  const canonical = provided[0];
+  if (provided.some((id) => id !== canonical)) {
+    console.warn(`[http 403] ${req.method} ${req.originalUrl}: mismatched userId across header/query/body`);
+    return res.status(403).json({ error: 'User identity mismatch.' });
+  }
+
+  req.userId = canonical;
   next();
 });
 
 app.get('/internal/whatsapp/status', (req, res) => {
-  res.json(view(sessions.get(req.userId)));
+  res.json(view(sessions.get(req.userId), req.userId));
 });
 
 app.get('/internal/whatsapp/diagnostics', (req, res) => {
@@ -947,6 +1111,11 @@ app.get('/internal/whatsapp/diagnostics', (req, res) => {
       node: process.version,
       wwebjs: readPackageVersion('whatsapp-web.js'),
       puppeteer: readPackageVersion('puppeteer'),
+    },
+    capacity: {
+      maxSessions: MAX_SESSIONS,
+      activeSessions: runningCount(),
+      maxConcurrentLaunches: MAX_CONCURRENT_LAUNCHES,
     },
     node: getNodeDiag(),
     cgroup: readCgroupMemory(),
@@ -977,20 +1146,85 @@ app.post('/internal/whatsapp/connect', async (req, res) => {
     const existing = sessions.get(req.userId);
     if (existing?.client && !existing.closed) return existing;
     if (existing) await close(existing);
-    if (runningCount() >= MAX_SESSIONS) return null;
-    // Prevent launching a second browser while another session is in its restart backoff.
-    const otherActive = [...sessions.values()].find(
-      (s) => s.userId !== req.userId && (s.client || s.restarting || s.closingPromise)
-    );
-    if (otherActive && MAX_SESSIONS <= 1) return null;
+
+    const hasCapacity = await hibernateIdleSessionIfNeeded(req.userId);
+    if (!hasCapacity) return null;
+
     return start(req.userId);
   });
   if (!session) {
     return res.status(429).json({
-      error: `The WhatsApp service is limited to ${MAX_SESSIONS} active session(s) to stay within container memory. Try again later.`,
+      error: `All ${MAX_SESSIONS} active WhatsApp worker slots are currently busy sending or scanning QR codes. Please try again in a minute.`,
     });
   }
-  res.json(view(session));
+  res.json(view(session, req.userId));
+});
+
+// Safely migrates a legacy Google-sub-keyed LocalAuth directory to the verified Firebase UID.
+app.post('/internal/whatsapp/migrate-legacy', async (req, res) => {
+  const rawLegacy = Array.isArray(req.body?.legacyUserIds) ? req.body.legacyUserIds : [];
+  const legacyIds = rawLegacy
+    .filter((id) => typeof id === 'string')
+    .map((id) => id.trim())
+    .filter((id) => USER_ID.test(id) && id !== req.userId)
+    .slice(0, 5);
+
+  if (legacyIds.length === 0) {
+    return res.json({ migrated: false });
+  }
+
+  const outcome = await withLock(req.userId, async () => {
+    if (sessions.has(req.userId) || fs.existsSync(profileDir(req.userId)) || fs.existsSync(markerFile(req.userId))) {
+      return { migrated: false, reason: 'target_already_exists' };
+    }
+
+    for (const legacyId of legacyIds) {
+      if (!fs.existsSync(profileDir(legacyId)) && !fs.existsSync(markerFile(legacyId))) {
+        continue;
+      }
+
+      const migratedNow = await withLock(legacyId, async () => {
+        const legacySession = sessions.get(legacyId);
+        const wasRunning = Boolean(legacySession?.client && !legacySession.closed);
+        const legacyMeta = readUserMeta(legacyId);
+        if (legacySession) {
+          await close(legacySession);
+          sessions.delete(legacyId);
+        }
+
+        if (fs.existsSync(profileDir(legacyId)) && !fs.existsSync(profileDir(req.userId))) {
+          fs.renameSync(profileDir(legacyId), profileDir(req.userId));
+        }
+        if (fs.existsSync(markerFile(legacyId)) && !fs.existsSync(markerFile(req.userId))) {
+          fs.renameSync(markerFile(legacyId), markerFile(req.userId));
+        }
+        if (fs.existsSync(metaFile(legacyId))) {
+          fs.rmSync(metaFile(legacyId), { force: true });
+        }
+        writeUserMeta(req.userId, {
+          accountName: legacySession?.accountName || legacyMeta?.accountName || null,
+          accountPhone: legacySession?.accountPhone || legacyMeta?.accountPhone || null,
+          connectedAt: legacySession?.connectedAt || legacyMeta?.connectedAt || null,
+          lastActiveAt: new Date().toISOString(),
+          hibernated: false,
+          migratedFromLegacy: true,
+        });
+        log(req.userId, 'migrated_legacy_whatsapp_session');
+        if (wasRunning && (await hibernateIdleSessionIfNeeded(req.userId))) {
+          start(req.userId);
+        }
+        return true;
+      });
+
+      if (migratedNow) {
+        return { migrated: true };
+      }
+    }
+
+    return { migrated: false };
+  });
+
+  res.json(outcome);
 });
 
 // logout=false closes the browser and keeps the link for the next connect.
@@ -1014,7 +1248,12 @@ app.post('/internal/whatsapp/disconnect', async (req, res) => {
     if (session) await close(session);
     sessions.delete(req.userId);
     forget(req.userId);
-    if (logout) fs.rmSync(profileDir(req.userId), { recursive: true, force: true, maxRetries: 4 });
+    writeUserMeta(req.userId, { hibernated: false });
+    if (logout) {
+      fs.rmSync(profileDir(req.userId), { recursive: true, force: true, maxRetries: 4 });
+      fs.rmSync(metaFile(req.userId), { force: true });
+      fs.rmSync(userRuntimeDir(req.userId), { recursive: true, force: true });
+    }
     return { unlinked };
   });
 
@@ -1293,18 +1532,33 @@ const server = app.listen(PORT, HOST, (err) => {
   console.log(
     `[diag_startup] node=${getNodeDiag().rssMb}Mb existingChromeProcs=${startupChrome?.count ?? 'unknown'} cg=${startupCg ? `${startupCg.version}:${startupCg.currentMb}/${startupCg.maxMb}Mb anon=${startupCg.anonMb ?? 'n/a'}Mb file=${startupCg.fileMb ?? 'n/a'}Mb oom=${startupCg.oom ?? 'n/a'} oomKill=${startupCg.oomKill ?? 'n/a'}` : 'n/a'} shm=${shmStats.freeMb ?? 'n/a'}/${shmStats.totalMb ?? 'n/a'}Mb(w=${shmStats.writable}) tmp=${tmpStats.freeMb ?? 'n/a'}/${tmpStats.totalMb ?? 'n/a'}Mb(w=${tmpStats.writable}) sessionDir=${sessionStats.freeMb ?? 'n/a'}/${sessionStats.totalMb ?? 'n/a'}Mb(w=${sessionStats.writable})`
   );
-  if (startupCg && typeof startupCg.maxMb === 'number' && startupCg.maxMb <= 1200 && MAX_SESSIONS > 1) {
-    console.warn(`[config] WARNING: MAX_SESSIONS=${MAX_SESSIONS} in a ${startupCg.maxMb} MB container risks OOM crashes. Set MAX_SESSIONS=1.`);
+  if (startupCg && typeof startupCg.maxMb === 'number' && startupCg.maxMb <= 1200 && MAX_SESSIONS > 2) {
+    console.warn(`[config] WARNING: MAX_SESSIONS=${MAX_SESSIONS} in a ${startupCg.maxMb} MB container risks OOM crashes. Lower MAX_SESSIONS (e.g. 1-2) or allocate 2-4 GB RAM.`);
   }
   if (process.env.RAILWAY_ENVIRONMENT && !SESSION_DIR.startsWith('/data')) {
     console.warn(`[config] WARNING: SESSION_DIR (${SESSION_DIR}) is not under /data. Attach a Railway Volume at /data and set SESSION_DIR=/data/sessions for persistence.`);
   }
-  // Reconnect the accounts that were linked before the restart.
+  // Reconnect the most recently active accounts up to MAX_SESSIONS; hibernate the rest for on-demand resume.
   const linked = fs.readdirSync(SESSION_DIR)
     .filter((name) => name.startsWith('active-'))
     .map((name) => name.slice('active-'.length))
-    .filter((id) => USER_ID.test(id));
-  for (const userId of linked.slice(0, MAX_SESSIONS)) start(userId);
+    .filter((id) => USER_ID.test(id))
+    .map((id) => {
+      const meta = readUserMeta(id);
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(markerFile(id)).mtimeMs;
+      } catch {
+        mtime = 0;
+      }
+      const lastTs = meta?.lastActiveAt ? new Date(meta.lastActiveAt).getTime() : 0;
+      return { id, score: Number.isFinite(lastTs) && lastTs > 0 ? lastTs : mtime };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((item) => item.id);
+
+  linked.slice(0, MAX_SESSIONS).forEach((userId) => start(userId));
+  linked.slice(MAX_SESSIONS).forEach((userId) => writeUserMeta(userId, { hibernated: true }));
 });
 
 async function shutdown(signal) {

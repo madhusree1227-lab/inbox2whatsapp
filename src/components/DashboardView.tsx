@@ -29,16 +29,21 @@ import type {
   WhatsAppLiveState,
 } from '../types/app';
 
+import { validateRecipientPhone } from '../utils/phone';
+
 interface DashboardViewProps {
   emails: EmailRecord[];
   notifications: NotificationRecord[];
   gmailMeta: GmailConnectionMeta | null;
+  gmailTokenActive: boolean;
+  recipientPhone: string;
   whatsappState: WhatsAppLiveState | null;
   health: HealthStatus | null;
   lastSyncStats: GmailSyncStats | null;
   syncing: boolean;
   testingWhatsApp: boolean;
   onSyncNow: () => void;
+  onConnectGmail: () => void;
   onTestWhatsApp: () => void;
   onNavigate: (view: AppView) => void;
   onSelectEmail: (email: EmailRecord) => void;
@@ -68,12 +73,15 @@ export function DashboardView({
   emails,
   notifications,
   gmailMeta,
+  gmailTokenActive,
+  recipientPhone,
   whatsappState,
   health,
   lastSyncStats,
   syncing,
   testingWhatsApp,
   onSyncNow,
+  onConnectGmail,
   onTestWhatsApp,
   onNavigate,
   onSelectEmail,
@@ -150,11 +158,24 @@ export function DashboardView({
         <div className="min-w-0">
           <p className="text-xs text-[#64748B] mb-1">Gmail Connection</p>
           <p className="text-sm font-semibold text-[#0F172A] truncate">
-            {gmailMeta?.connectionStatus === 'connected' ? 'Connected' : 'Disconnected'}
+            {gmailTokenActive
+              ? 'Connected'
+              : gmailMeta?.gmailAddress
+              ? 'Reconnect Gmail'
+              : 'Not Connected'}
           </p>
           <p className="text-xs text-[#64748B] truncate mt-0.5">
-            {gmailMeta?.gmailAddress || 'Not synced yet'}
+            {gmailMeta?.gmailAddress || 'No Gmail linked yet'}
           </p>
+          {!gmailTokenActive && (
+            <button
+              type="button"
+              onClick={onConnectGmail}
+              className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
+            >
+              {gmailMeta?.gmailAddress ? 'Authorize Gmail sync' : 'Connect Gmail'}
+            </button>
+          )}
         </div>
         <div className="min-w-0">
           <p className="text-xs text-[#64748B] mb-1">Personal WhatsApp</p>
@@ -165,18 +186,23 @@ export function DashboardView({
               ? 'Waiting for QR Scan'
               : whatsappState?.status === 'connecting'
               ? 'Connecting...'
+              : whatsappState?.hibernated
+              ? 'Paused (Saved)'
               : whatsappState?.status === 'error'
               ? 'Connection Error'
               : whatsappState?.status === 'service_unconfigured'
               ? 'Worker Not Set Up'
               : 'Disconnected'}
           </p>
+          <p className="text-xs text-[#64748B] truncate mt-0.5">
+            Target: {validateRecipientPhone(recipientPhone).formatted}
+          </p>
           <button
             type="button"
             onClick={() => onNavigate('settings')}
             className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
           >
-            {whatsappState?.status === 'connected' ? 'Manage QR session' : 'Connect WhatsApp'}
+            {whatsappState?.status === 'connected' ? 'Manage QR & number' : 'Connect WhatsApp'}
           </button>
         </div>
         <div className="min-w-0">
@@ -295,16 +321,29 @@ export function DashboardView({
               <Mail className="w-8 h-8 text-[#6D28D9] mb-2" />
               <p className="text-sm font-medium text-[#0F172A] mb-1">No emails synced yet</p>
               <p className="text-xs text-[#64748B] max-w-xs mb-3">
-                Click Sync Now to fetch messages from your real Gmail inbox and run Gemini AI classification.
+                {gmailTokenActive
+                  ? 'Click Sync Now to fetch messages from your real Gmail inbox and run Gemini AI classification.'
+                  : 'Connect your personal Gmail account with read-only OAuth to fetch and classify your emails.'}
               </p>
-              <button
-                type="button"
-                onClick={onSyncNow}
-                disabled={syncing}
-                className="px-3.5 py-1.5 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors"
-              >
-                Sync Gmail Inbox
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {!gmailTokenActive && (
+                  <button
+                    type="button"
+                    onClick={onConnectGmail}
+                    className="px-3.5 py-1.5 rounded-lg border border-[#6D28D9] text-[#6D28D9] text-xs font-medium hover:bg-[#F5F3FF] transition-colors"
+                  >
+                    Connect Gmail
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onSyncNow}
+                  disabled={syncing}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors"
+                >
+                  {gmailTokenActive ? 'Sync Gmail Inbox' : 'Connect & Sync Gmail'}
+                </button>
+              </div>
             </div>
           ) : (
             <div className="h-[220px] w-full">

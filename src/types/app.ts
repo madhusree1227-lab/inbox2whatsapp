@@ -107,6 +107,8 @@ export interface WhatsAppLiveState {
   available: boolean;
   mode: 'external_service' | 'embedded_local' | 'unconfigured';
   status: WhatsAppConnectionStatus;
+  hibernated?: boolean;
+  hasPersistedSession?: boolean;
   qrCodeDataUrl: string | null;
   qrExpiresAt: string | null;
   accountName: string | null;

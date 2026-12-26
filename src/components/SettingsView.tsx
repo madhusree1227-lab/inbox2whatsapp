@@ -27,6 +27,7 @@ import {
   STANDARD_SOUND_OPTIONS,
 } from '../utils/notificationSound';
 import type { BrowserPushCapabilities } from '../utils/pushNotifications';
+import { validateRecipientPhone } from '../utils/phone';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -42,6 +43,8 @@ export interface WhatsAppTestResult {
 interface SettingsViewProps {
   settings: UserSettings;
   gmailMeta: GmailConnectionMeta | null;
+  gmailTokenActive: boolean;
+  connectingGmail: boolean;
   whatsappState: WhatsAppLiveState | null;
   lastTestResult: WhatsAppTestResult | null;
   syncing: boolean;
@@ -73,6 +76,8 @@ interface SettingsViewProps {
 export function SettingsView({
   settings,
   gmailMeta,
+  gmailTokenActive,
+  connectingGmail,
   whatsappState,
   lastTestResult,
   syncing,
@@ -119,7 +124,21 @@ export function SettingsView({
     }
   };
 
+  const phoneCheck = validateRecipientPhone(draft.notificationPreferences.recipientPhone);
   const hasUnsavedChanges = JSON.stringify(draft) !== JSON.stringify(settings);
+
+  const handleSaveNormalized = () => {
+    if (!phoneCheck.valid) return;
+    const normalizedSettings: UserSettings = {
+      ...draft,
+      notificationPreferences: {
+        ...draft.notificationPreferences,
+        recipientPhone: phoneCheck.normalized,
+      },
+    };
+    setDraft(normalizedSettings);
+    onSaveSettings(normalizedSettings);
+  };
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -127,7 +146,7 @@ export function SettingsView({
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">Settings</h1>
           <p className="text-sm text-[#64748B] mt-0.5">
-            Configure Gmail synchronization, personal WhatsApp Web QR linking, AI rules, and privacy.
+            Configure your Gmail connection, independent WhatsApp QR session, recipient number, AI rules, and privacy.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -136,8 +155,8 @@ export function SettingsView({
           )}
           <button
             type="button"
-            onClick={() => onSaveSettings(draft)}
-            disabled={savingSettings}
+            onClick={handleSaveNormalized}
+            disabled={savingSettings || !phoneCheck.valid}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
           >
             <Save className="w-4 h-4" />
@@ -175,6 +194,8 @@ export function SettingsView({
               ? 'Waiting for QR'
               : whatsappState?.status === 'connecting'
               ? 'Connecting'
+              : whatsappState?.hibernated
+              ? 'Paused (Saved)'
               : whatsappState?.status === 'error'
               ? 'Error'
               : whatsappState?.status === 'service_unconfigured'
@@ -245,6 +266,20 @@ export function SettingsView({
                 Connected since {new Date(whatsappState.connectedAt).toLocaleString()}
               </p>
             )}
+          </div>
+        )}
+
+        {/* Hibernated / Persisted Session Notice */}
+        {whatsappState?.status === 'disconnected' && whatsappState?.hasPersistedSession && (
+          <div className="p-3.5 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-xs text-[#4C1D95] space-y-1">
+            <p className="font-semibold">
+              Saved WhatsApp session ready to resume
+              {whatsappState.accountPhone ? ` (${whatsappState.accountPhone})` : ''}
+            </p>
+            <p className="leading-relaxed">
+              {whatsappState.message ||
+                'Your WhatsApp Web session is saved on the worker. Click Resume WhatsApp Session below to reconnect without scanning a new QR code.'}
+            </p>
           </div>
         )}
 
@@ -321,6 +356,8 @@ export function SettingsView({
               ? 'Initializing Session...'
               : whatsappState?.status === 'connected' || whatsappState?.status === 'error'
               ? 'Reconnect Session'
+              : whatsappState?.hasPersistedSession
+              ? 'Resume WhatsApp Session'
               : 'Connect Personal WhatsApp'}
           </button>
           <button
@@ -335,7 +372,7 @@ export function SettingsView({
           <button
             type="button"
             onClick={onTestWhatsApp}
-            disabled={testingWhatsApp || whatsappState?.status !== 'connected'}
+            disabled={testingWhatsApp || whatsappState?.status !== 'connected' || !phoneCheck.valid}
             title={whatsappState?.status !== 'connected' ? 'Connect WhatsApp first to send a test message' : undefined}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-50"
           >
@@ -367,19 +404,77 @@ export function SettingsView({
             </>
           )}
         </div>
+
+        {/* Dedicated Per-User Recipient WhatsApp Number */}
+        <div className="p-4 rounded-xl bg-[#F8F7FC] border border-[#E4E1EE] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="wa-recipient" className="text-xs font-semibold text-[#0F172A]">
+              Recipient WhatsApp Number (for your alerts)
+            </label>
+            <span className="text-[11px] font-medium text-[#6D28D9]">
+              Active target: {validateRecipientPhone(settings.notificationPreferences.recipientPhone).formatted}
+            </span>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              id="wa-recipient"
+              type="tel"
+              placeholder="e.g. +14155552671 (leave blank for self-chat)"
+              value={draft.notificationPreferences.recipientPhone}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  notificationPreferences: {
+                    ...draft.notificationPreferences,
+                    recipientPhone: e.target.value,
+                  },
+                })
+              }
+              className={`flex-1 px-3 py-2 rounded-lg border text-sm bg-white focus:outline-none ${
+                phoneCheck.valid
+                  ? 'border-[#E4E1EE] focus:border-[#6D28D9]'
+                  : 'border-[#FCA5A5] focus:border-[#DC2626]'
+              }`}
+            />
+            <button
+              type="button"
+              onClick={handleSaveNormalized}
+              disabled={savingSettings || !phoneCheck.valid}
+              className="px-3.5 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              {savingSettings ? 'Saving...' : 'Save Recipient Number'}
+            </button>
+          </div>
+          {!phoneCheck.valid ? (
+            <p className="text-xs text-[#DC2626]">{phoneCheck.error}</p>
+          ) : (
+            <p className="text-[11px] text-[#64748B] leading-snug">
+              Include country code (7–15 digits) to deliver alerts to a dedicated WhatsApp chat with audible phone ringtones, or leave blank to message yourself.
+            </p>
+          )}
+        </div>
       </section>
 
       {/* Section 2: Gmail Settings */}
       <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">
-        <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
-          <Mail className="w-5 h-5 text-[#6D28D9]" />
-          Gmail Synchronization
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+            <Mail className="w-5 h-5 text-[#6D28D9]" />
+            Gmail Synchronization
+          </h2>
+          <span
+            className={`text-xs font-semibold ${
+              gmailTokenActive ? 'text-[#15803D]' : 'text-[#64748B]'
+            }`}
+          >
+            {gmailTokenActive ? 'OAuth Active' : 'OAuth Authorization Needed'}
+          </span>
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
           <div>
-            <p className="text-xs text-[#64748B]">Connected Account</p>
+            <p className="text-xs text-[#64748B]">Linked Gmail Account</p>
             <p className="font-medium text-[#0F172A] mt-0.5">
-              {gmailMeta?.gmailAddress || 'Not synced yet'}
+              {gmailMeta?.gmailAddress || 'Not linked yet'}
             </p>
           </div>
           <div>
@@ -454,6 +549,18 @@ export function SettingsView({
         <div className="flex flex-wrap gap-2.5 pt-2">
           <button
             type="button"
+            onClick={onReconnectGmail}
+            disabled={connectingGmail}
+            className="px-3.5 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+          >
+            {connectingGmail
+              ? 'Connecting Gmail...'
+              : gmailMeta?.gmailAddress
+              ? 'Reconnect or Switch Gmail Account'
+              : 'Connect Gmail Account'}
+          </button>
+          <button
+            type="button"
             onClick={() => onSyncNow(false)}
             disabled={syncing}
             className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
@@ -467,13 +574,6 @@ export function SettingsView({
             className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
           >
             {syncing ? 'Syncing...' : 'Full Inbox Resync'}
-          </button>
-          <button
-            type="button"
-            onClick={onReconnectGmail}
-            className="px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap"
-          >
-            Reconnect Gmail Account
           </button>
         </div>
       </section>
@@ -891,31 +991,7 @@ export function SettingsView({
           </label>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
-          <div>
-            <label htmlFor="wa-recipient" className="block text-xs text-[#64748B] mb-1">
-              Recipient phone (blank = self-chat)
-            </label>
-            <input
-              id="wa-recipient"
-              type="tel"
-              placeholder="e.g. 919876543210"
-              value={draft.notificationPreferences.recipientPhone}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  notificationPreferences: {
-                    ...draft.notificationPreferences,
-                    recipientPhone: e.target.value,
-                  },
-                })
-              }
-              className="w-full px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-sm"
-            />
-            <p className="text-[11px] text-[#64748B] mt-1 leading-snug">
-              WhatsApp mutes phone chimes for self-chat (&ldquo;Message Yourself&rdquo;). Enter a separate WhatsApp number for phone ring alerts, or use browser sound &amp; push alerts above.
-            </p>
-          </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
           <div>
             <label htmlFor="qh-start" className="block text-xs text-[#64748B] mb-1">
               Quiet hours start

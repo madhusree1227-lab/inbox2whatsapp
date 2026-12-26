@@ -14,7 +14,7 @@ RUN apt-get update \
 
 ENV NODE_ENV=production \
     PORT=8080 \
-    MAX_SESSIONS=1 \
+    MAX_SESSIONS=5 \
     PUPPETEER_SKIP_DOWNLOAD=true \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 

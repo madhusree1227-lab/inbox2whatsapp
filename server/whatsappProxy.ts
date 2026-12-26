@@ -445,6 +445,8 @@ export async function connectWhatsApp(userId: string): Promise<WhatsAppLiveState
       available: true,
       mode: 'external_service',
       status: data.status || 'connecting',
+      hibernated: Boolean(data.hibernated),
+      hasPersistedSession: Boolean(data.hasPersistedSession),
       qrCodeDataUrl: data.qrCodeDataUrl || null,
       qrExpiresAt: data.qrExpiresAt || null,
       accountName: data.accountName || null,
@@ -485,6 +487,8 @@ export async function getWhatsAppStatus(userId: string): Promise<WhatsAppLiveSta
       available: true,
       mode: 'external_service',
       status: data.status || 'disconnected',
+      hibernated: Boolean(data.hibernated),
+      hasPersistedSession: Boolean(data.hasPersistedSession),
       qrCodeDataUrl: data.qrCodeDataUrl || null,
       qrExpiresAt: data.qrExpiresAt || null,
       accountName: data.accountName || null,
@@ -665,3 +669,34 @@ export async function sendWhatsAppMessage(
     };
   }
 }
+
+export async function migrateLegacyWhatsAppSession(
+  userId: string,
+  legacyUserIds: string[]
+): Promise<{ migrated: boolean }> {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.configured || cfg.configError || legacyUserIds.length === 0) {
+    return { migrated: false };
+  }
+
+  const cleanLegacy = legacyUserIds
+    .map((id) => id.trim())
+    .filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id) && id !== userId)
+    .slice(0, 5);
+  if (cleanLegacy.length === 0) {
+    return { migrated: false };
+  }
+
+  try {
+    const res = await callWorker<{ migrated?: boolean }>('/internal/whatsapp/migrate-legacy', {
+      method: 'POST',
+      userId,
+      body: { userId, legacyUserIds: cleanLegacy },
+      timeoutMs: 10000,
+    });
+    return { migrated: Boolean(res.migrated) };
+  } catch {
+    return { migrated: false };
+  }
+}
+
