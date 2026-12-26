@@ -47,6 +47,11 @@ const USER_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const rawProtocolTimeout = Number(process.env.PUPPETEER_PROTOCOL_TIMEOUT_MS || 120000);
 const PUPPETEER_PROTOCOL_TIMEOUT_MS =
   Number.isFinite(rawProtocolTimeout) && rawProtocolTimeout >= 30000 ? Math.floor(rawProtocolTimeout) : 120000;
+const rawAuthTimeout = Number(process.env.WHATSAPP_AUTH_TIMEOUT_MS || 90000);
+const AUTH_TIMEOUT_MS =
+  Number.isFinite(rawAuthTimeout) && rawAuthTimeout >= 30000
+    ? Math.min(300000, Math.floor(rawAuthTimeout))
+    : 90000;
 const rawChromeOldSpace = Number(process.env.CHROME_MAX_OLD_SPACE_MB || 448);
 const CHROME_MAX_OLD_SPACE_MB =
   Number.isFinite(rawChromeOldSpace) && rawChromeOldSpace >= 256 ? Math.floor(rawChromeOldSpace) : 448;
@@ -653,7 +658,7 @@ function start(userId, attempts = 0) {
   update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
   log(
     userId,
-    `launch_started attempt=${attempts}/${MAX_RECONNECTS} lowMemMode=${isLowMemContainer} chromeOldSpaceMb=${isLowMemContainer ? CHROME_MAX_OLD_SPACE_MB : 'default'} existingChromeProcs=${existingProcs?.count ?? 'unknown'} ${getRuntimeDiag()}`
+    `launch_started attempt=${attempts}/${MAX_RECONNECTS} lowMemMode=${isLowMemContainer} authTimeoutMs=${AUTH_TIMEOUT_MS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} chromeOldSpaceMb=${isLowMemContainer ? CHROME_MAX_OLD_SPACE_MB : 'default'} existingChromeProcs=${existingProcs?.count ?? 'unknown'} ${getRuntimeDiag()}`
   );
 
   // Chromium lock files left on the volume by a killed container block startup.
@@ -663,6 +668,7 @@ function start(userId, attempts = 0) {
 
   const client = new Client({
     authStrategy: new LocalAuth({ clientId: userId, dataPath: SESSION_DIR }),
+    authTimeoutMs: AUTH_TIMEOUT_MS,
     qrMaxRetries: QR_MAX_RETRIES,
     puppeteer: {
       headless: true,
@@ -776,9 +782,25 @@ function start(userId, attempts = 0) {
     end(session, 'disconnected', `Disconnected (${reason || 'closed'}). Click Connect to try again.`);
   });
 
+  const formatSessionError = (err) => {
+    const raw = err?.message || String(err || 'Unknown WhatsApp Web initialization error');
+    const namePrefix = err?.name && !raw.includes(err.name) ? `${err.name}: ` : '';
+    const detail = `${namePrefix}${raw}`;
+    if (raw === 'auth timeout') {
+      return `WhatsApp Web did not finish loading within ${Math.round(AUTH_TIMEOUT_MS / 1000)}s (auth timeout). Check network access to web.whatsapp.com or worker CPU/memory and click Connect to retry.`;
+    }
+    if (raw === 'ready timeout') {
+      return 'WhatsApp Web authenticated, but the page bridge timed out after 30s (ready timeout). Click Reconnect Session to retry.';
+    }
+    if (/waiting failed:\s*\d+ms exceeded/i.test(raw)) {
+      return `WhatsApp Web timed out waiting for browser state (${detail}; authTimeoutMs=${AUTH_TIMEOUT_MS}). Check worker memory/CPU or network access to web.whatsapp.com and click Connect to retry.`;
+    }
+    return detail;
+  };
+
   const failed = (err) => {
     dumpStderrTail(session, `init_or_runtime_error`);
-    end(session, 'error', 'Could not run the WhatsApp Web session.', err?.message || String(err));
+    end(session, 'error', 'Could not run the WhatsApp Web session.', formatSessionError(err));
   };
 
   session.initialized = client.initialize().then(
@@ -1261,7 +1283,7 @@ const server = app.listen(PORT, HOST, (err) => {
   }
   console.log(`[http] listening on ${HOST}:${PORT}`);
   console.log(
-    `[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} maxReconnects=${MAX_RECONNECTS} stabilityWindowMs=${STABILITY_WINDOW_MS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} wwebjs=${readPackageVersion('whatsapp-web.js')} puppeteer=${readPackageVersion('puppeteer')} secretConfigured=true`
+    `[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} maxReconnects=${MAX_RECONNECTS} stabilityWindowMs=${STABILITY_WINDOW_MS} authTimeoutMs=${AUTH_TIMEOUT_MS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} wwebjs=${readPackageVersion('whatsapp-web.js')} puppeteer=${readPackageVersion('puppeteer')} secretConfigured=true`
   );
   const startupCg = readCgroupMemory();
   const startupChrome = readChromiumProcessSummary();

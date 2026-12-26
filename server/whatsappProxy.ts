@@ -290,6 +290,40 @@ async function probeWorkerHealth(baseUrl: string): Promise<string | null> {
   }
 }
 
+export type WorkerOperation = 'status' | 'connect' | 'disconnect' | 'send';
+
+export function getWorkerRequestTimeoutMs(operation: WorkerOperation): number {
+  if (operation === 'send') return 82000;
+  const rawOverride = Number(process.env.WHATSAPP_WORKER_TIMEOUT_MS);
+  if (Number.isFinite(rawOverride) && rawOverride >= 10000) {
+    return Math.min(120000, Math.floor(rawOverride));
+  }
+  return operation === 'connect' || operation === 'disconnect' ? 35000 : 20000;
+}
+
+export function formatWorkerNetworkError(
+  err: unknown,
+  baseUrl: string,
+  path: string,
+  timeoutMs: number,
+  secret = ''
+): string {
+  const cleanPath = path.split('?')[0];
+  const origin = safeOrigin(baseUrl);
+  const errObj = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } } | null;
+  const name = errObj?.name || '';
+  const rawMessage = redactSecret(errObj?.message || String(err || 'Unknown worker error'), secret).trim();
+  const causeCode = errObj?.cause?.code || errObj?.code || '';
+  const causeMsg = redactSecret(errObj?.cause?.message || '', secret).trim();
+
+  if (name === 'AbortError' || name === 'TimeoutError' || /aborted|timed out/i.test(rawMessage)) {
+    return `Timed out waiting for WhatsApp worker at ${origin} on ${cleanPath} after ${Math.round(timeoutMs / 1000)}s (${rawMessage || name}).`;
+  }
+
+  const causeSuffix = [causeCode, causeMsg && causeMsg !== rawMessage ? causeMsg : ''].filter(Boolean).join(': ');
+  return `Failed to reach WhatsApp worker at ${origin} on ${cleanPath}: ${rawMessage}${causeSuffix ? ` (${causeSuffix})` : ''}.`;
+}
+
 async function callWorker<T>(
   path: string,
   options: { method: 'GET' | 'POST'; userId: string; body?: Record<string, unknown>; timeoutMs?: number }
@@ -307,7 +341,7 @@ async function callWorker<T>(
     throw new Error('Invalid authenticated user identifier for WhatsApp session.');
   }
 
-  const timeoutMs = options.timeoutMs ?? 15000;
+  const timeoutMs = options.timeoutMs ?? getWorkerRequestTimeoutMs('status');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -380,6 +414,16 @@ async function callWorker<T>(
       }
       throw new Error(detail);
     }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (
+      errMsg.startsWith('WhatsApp worker') ||
+      errMsg.startsWith('WHATSAPP_SERVICE_URL') ||
+      errMsg === 'SERVICE_UNCONFIGURED'
+    ) {
+      throw err;
+    }
+    throw new Error(formatWorkerNetworkError(err, cfg.baseUrl, path, timeoutMs, cfg.secret));
   } finally {
     clearTimeout(timer);
   }
@@ -395,6 +439,7 @@ export async function connectWhatsApp(userId: string): Promise<WhatsAppLiveState
       method: 'POST',
       userId,
       body: { userId },
+      timeoutMs: getWorkerRequestTimeoutMs('connect'),
     });
     return {
       available: true,
@@ -495,6 +540,7 @@ export async function disconnectWhatsApp(userId: string, logout = false): Promis
       method: 'POST',
       userId,
       body: { userId, logout },
+      timeoutMs: getWorkerRequestTimeoutMs('disconnect'),
     });
     return {
       available: true,

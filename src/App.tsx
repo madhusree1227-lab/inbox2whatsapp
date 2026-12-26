@@ -948,11 +948,31 @@ export default function App() {
       .then((next) => {
         if (!cancelled) setWhatsAppState(next);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiAuthError) {
+          handleAuthExpiry(err.message);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Unable to reach WhatsApp service.';
+        setWhatsAppState((prev) => ({
+          available: prev?.available ?? true,
+          mode: prev?.mode ?? 'external_service',
+          status: 'error',
+          qrCodeDataUrl: null,
+          qrExpiresAt: null,
+          accountName: null,
+          accountPhone: null,
+          connectedAt: null,
+          lastActiveAt: prev?.lastActiveAt ?? null,
+          message: 'Failed to reach WhatsApp Web service.',
+          error: msg,
+        }));
+      });
     return () => {
       cancelled = true;
     };
-  }, [accessToken, activeView, loadLiveWhatsAppWithQr]);
+  }, [accessToken, activeView, handleAuthExpiry, loadLiveWhatsAppWithQr]);
 
   // Poll WhatsApp status gently only while waiting for QR scan / connecting
   useEffect(() => {
@@ -1183,7 +1203,8 @@ export default function App() {
         handleAuthExpiry(err.message);
         return;
       }
-      showToast('error', 'Unable to refresh WhatsApp status.');
+      const msg = err instanceof Error ? err.message : 'Unable to refresh WhatsApp status.';
+      showToast('error', msg);
     } finally {
       setWhatsappBusy(false);
     }

@@ -256,15 +256,17 @@ export function SettingsView({
               {whatsappState.message ||
                 (whatsappState.status === 'qr_ready'
                   ? 'Waiting for QR image from the WhatsApp worker...'
-                  : 'Starting WhatsApp Web browser session... This can take 10–20 seconds.')}
+                  : 'Starting WhatsApp Web browser session... First launch or QR generation can take 15–45 seconds.')}
             </span>
           </div>
         )}
 
-        {whatsappState?.error && (
+        {(whatsappState?.error || whatsappState?.status === 'error') && (
           <div className="p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] space-y-1.5">
             <p className="font-semibold">WhatsApp connection error</p>
-            <p className="break-words leading-relaxed">{whatsappState.error}</p>
+            <p className="break-words leading-relaxed">
+              {whatsappState.error || whatsappState.message || 'Unable to connect to the WhatsApp Web worker.'}
+            </p>
           </div>
         )}
 
@@ -309,11 +311,17 @@ export function SettingsView({
           <button
             type="button"
             onClick={onConnectWhatsApp}
-            disabled={whatsappBusy}
+            disabled={whatsappBusy || (whatsappState?.status === 'connecting' && !whatsappState?.message?.includes('restarting'))}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors disabled:opacity-60 whitespace-nowrap"
           >
             <QrCode className="w-4 h-4" />
-            {whatsappState?.status === 'connected' ? 'Reconnect Session' : 'Connect Personal WhatsApp'}
+            {whatsappBusy
+              ? 'Connecting...'
+              : whatsappState?.status === 'connecting' && !whatsappState?.message?.includes('restarting')
+              ? 'Initializing Session...'
+              : whatsappState?.status === 'connected' || whatsappState?.status === 'error'
+              ? 'Reconnect Session'
+              : 'Connect Personal WhatsApp'}
           </button>
           <button
             type="button"

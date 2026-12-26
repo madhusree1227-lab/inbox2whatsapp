@@ -5,8 +5,10 @@ import {
   connectWhatsApp,
   describeNonJsonResponse,
   extractWorkerErrorDetail,
+  formatWorkerNetworkError,
   getWhatsAppConfig,
   getWhatsAppStatus,
+  getWorkerRequestTimeoutMs,
   normalizeWorkerUrl,
   sendWhatsAppMessage,
 } from './whatsappProxy';
@@ -339,3 +341,54 @@ test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup v
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('getWorkerRequestTimeoutMs uses safe defaults and respects WHATSAPP_WORKER_TIMEOUT_MS', () => {
+  const prev = process.env.WHATSAPP_WORKER_TIMEOUT_MS;
+  try {
+    delete process.env.WHATSAPP_WORKER_TIMEOUT_MS;
+    assert.equal(getWorkerRequestTimeoutMs('status'), 20000);
+    assert.equal(getWorkerRequestTimeoutMs('connect'), 35000);
+    assert.equal(getWorkerRequestTimeoutMs('disconnect'), 35000);
+    assert.equal(getWorkerRequestTimeoutMs('send'), 82000);
+
+    process.env.WHATSAPP_WORKER_TIMEOUT_MS = '45000';
+    assert.equal(getWorkerRequestTimeoutMs('status'), 45000);
+    assert.equal(getWorkerRequestTimeoutMs('connect'), 45000);
+    assert.equal(getWorkerRequestTimeoutMs('send'), 82000);
+
+    process.env.WHATSAPP_WORKER_TIMEOUT_MS = '500';
+    assert.equal(getWorkerRequestTimeoutMs('connect'), 35000);
+  } finally {
+    if (prev === undefined) delete process.env.WHATSAPP_WORKER_TIMEOUT_MS;
+    else process.env.WHATSAPP_WORKER_TIMEOUT_MS = prev;
+  }
+});
+
+test('formatWorkerNetworkError preserves AbortError timeout and underlying fetch cause while redacting secrets', () => {
+  const abortErr = new Error('The operation was aborted due to timeout');
+  abortErr.name = 'AbortError';
+  const abortMsg = formatWorkerNetworkError(
+    abortErr,
+    'https://worker.example.com',
+    '/internal/whatsapp/connect',
+    35000
+  );
+  assert.match(abortMsg, /Timed out waiting for WhatsApp worker/);
+  assert.match(abortMsg, /after 35s/);
+  assert.match(abortMsg, /\/internal\/whatsapp\/connect/);
+
+  const secret = 's'.repeat(40);
+  const netErr = new Error('fetch failed') as Error & { cause?: { code?: string; message?: string } };
+  netErr.cause = { code: 'ECONNREFUSED', message: `connect ECONNREFUSED 127.0.0.1:8080 ${secret}` };
+  const netMsg = formatWorkerNetworkError(
+    netErr,
+    'https://worker.example.com',
+    '/internal/whatsapp/status?userId=123',
+    20000,
+    secret
+  );
+  assert.match(netMsg, /ECONNREFUSED/);
+  assert.match(netMsg, /\[redacted\]/);
+  assert.equal(netMsg.includes(secret), false);
+});
+
