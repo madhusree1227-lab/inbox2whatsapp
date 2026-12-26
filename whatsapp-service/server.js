@@ -21,9 +21,10 @@ if (SECRET.length < 32) {
   process.exit(1);
 }
 
-const PORT = Number(process.env.PORT || 8080);
-// start.mjs binds this to loopback when the worker shares a container with the web app.
-const HOST = process.env.HOST || '0.0.0.0';
+const parsedPort = Number(process.env.PORT);
+const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 8080;
+// start.mjs binds the worker to WORKER_PORT when sharing a container with the web app.
+const HOST = (process.env.HOST || '').trim() || '0.0.0.0';
 const rawMaxSessions = Number(process.env.MAX_SESSIONS || 1);
 const MAX_SESSIONS = Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1 ? Math.floor(rawMaxSessions) : 1;
 const SESSION_DIR = path.resolve(
