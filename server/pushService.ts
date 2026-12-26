@@ -23,12 +23,28 @@ const MAX_USERS_IN_CACHE = 500;
 const MAX_SUBS_PER_USER = 10;
 const MAX_DEDUP_PER_USER = 500;
 
+function stripWrappingQuotes(raw: string | undefined): string {
+  return (raw || '').trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
+
+export function normalizeVapidConfig(env: {
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
+}): { publicKey: string; privateKey: string; subject: string } {
+  const publicKey = stripWrappingQuotes(env.VAPID_PUBLIC_KEY);
+  const privateKey = stripWrappingQuotes(env.VAPID_PRIVATE_KEY);
+  let subject = stripWrappingQuotes(env.VAPID_SUBJECT) || 'mailto:alerts@inbox2whatsapp.app';
+  if (subject && !subject.startsWith('mailto:') && !subject.startsWith('https://') && subject.includes('@')) {
+    subject = `mailto:${subject}`;
+  }
+  return { publicKey, privateKey, subject };
+}
+
 function ensureVapid() {
   if (vapidInitialized) return;
   vapidInitialized = true;
-  const publicKey = (process.env.VAPID_PUBLIC_KEY || '').trim();
-  const privateKey = (process.env.VAPID_PRIVATE_KEY || '').trim();
-  const subject = (process.env.VAPID_SUBJECT || 'mailto:alerts@inbox2whatsapp.app').trim();
+  const { publicKey, privateKey, subject } = normalizeVapidConfig(process.env);
 
   if (!publicKey || !privateKey) {
     vapidConfigured = false;
