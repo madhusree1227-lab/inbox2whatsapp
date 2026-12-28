@@ -1093,6 +1093,16 @@ export function SettingsView({
             Delete Application Data
           </button>
         </div>
+
+        <p className="text-xs text-[#64748B] pt-1">
+          Support &amp; full account deletion requests:{' '}
+          <a
+            href="mailto:inbox2whatsapp.support@gmail.com"
+            className="font-medium text-[#6D28D9] hover:underline"
+          >
+            inbox2whatsapp.support@gmail.com
+          </a>
+        </p>
       </section>
 
       <ConfirmDialog

@@ -120,6 +120,8 @@ import { EmailsView } from './components/EmailsView';
 import { NotificationsView } from './components/NotificationsView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { SettingsView, type WhatsAppTestResult } from './components/SettingsView';
+import { PrivacyPolicyView } from './components/PrivacyPolicyView';
+import { isPrivacyRoute } from './utils/routes';
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -132,6 +134,9 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboar
 ];
 
 export default function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [user, setUser] = useState<User | null>(null);
   const [userEmailVerified, setUserEmailVerified] = useState(false);
@@ -226,6 +231,30 @@ export default function App() {
       for (const timer of timers.values()) window.clearTimeout(timer);
       timers.clear();
     };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.title = isPrivacyRoute(pathname)
+      ? 'Privacy Policy — inBox2Whatsapp'
+      : 'inBox2Whatsapp — Your Important Emails, Delivered to WhatsApp';
+  }, [pathname]);
+
+  const navigateToPath = useCallback((nextPath: string) => {
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({}, '', nextPath);
+      }
+      setPathname(nextPath);
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
   }, []);
 
   const showToast = useCallback((kind: 'success' | 'info' | 'error', text: string) => {
@@ -1800,6 +1829,17 @@ export default function App() {
     }
   }, [pendingOpenEmailId, isCheckingAuth, user?.emailVerified, emails, alerts, selectEmailFromDashboard]);
 
+  if (isPrivacyRoute(pathname)) {
+    return (
+      <ErrorBoundary>
+        <PrivacyPolicyView
+          isSignedIn={Boolean(user && (user.emailVerified || userEmailVerified))}
+          onBackToApp={() => navigateToPath('/')}
+        />
+      </ErrorBoundary>
+    );
+  }
+
   if (isCheckingAuth) {
     return (
       <div className="min-h-screen bg-[#F8F7FC] flex items-center justify-center">
@@ -1826,6 +1866,7 @@ export default function App() {
           onResendVerification={handleResendVerification}
           onCheckVerification={handleCheckVerification}
           onLogoutUnverified={handleLogout}
+          onOpenPrivacy={() => navigateToPath('/privacy')}
         />
       </ErrorBoundary>
     );
@@ -2164,6 +2205,34 @@ export default function App() {
               />
             )}
           </main>
+
+          <footer className="border-t border-[#E4E1EE] bg-white/80 mt-auto">
+            <div className="max-w-7xl w-full mx-auto px-5 sm:px-7 lg:px-8 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#64748B]">
+              <span>inBox2Whatsapp — Multi-User Email to WhatsApp Alerts</span>
+              <div className="flex flex-wrap items-center gap-4">
+                <span>
+                  Support:{' '}
+                  <a
+                    href="mailto:inbox2whatsapp.support@gmail.com"
+                    className="font-medium text-[#6D28D9] hover:underline"
+                  >
+                    inbox2whatsapp.support@gmail.com
+                  </a>
+                </span>
+                <span aria-hidden="true">·</span>
+                <a
+                  href="/privacy"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateToPath('/privacy');
+                  }}
+                  className="font-medium text-[#6D28D9] hover:underline"
+                >
+                  Privacy Policy
+                </a>
+              </div>
+            </div>
+          </footer>
         </div>
       </div>
     </ErrorBoundary>

@@ -26,6 +26,7 @@ interface SignedOutViewProps {
   onResendVerification?: () => Promise<void>;
   onCheckVerification?: () => Promise<void>;
   onLogoutUnverified?: () => Promise<void>;
+  onOpenPrivacy: () => void;
 }
 
 const HERO_IMAGE = '/src/assets/images/inbox_flow_hero_1798089428113.jpg';
@@ -42,6 +43,7 @@ export function SignedOutView({
   onResendVerification,
   onCheckVerification,
   onLogoutUnverified,
+  onOpenPrivacy,
 }: SignedOutViewProps) {
   const [imageFailed, setImageFailed] = useState(false);
   const [mode, setMode] = useState<AuthMode>('signin');
@@ -141,7 +143,17 @@ export function SignedOutView({
               Personal WhatsApp
             </a>
             <a href="#privacy" className="hover:text-[#0F172A] transition-colors whitespace-nowrap shrink-0">
-              Privacy
+              Data Isolation
+            </a>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                onOpenPrivacy();
+              }}
+              className="hover:text-[#6D28D9] transition-colors whitespace-nowrap shrink-0"
+            >
+              Privacy Policy
             </a>
           </nav>
 
@@ -242,6 +254,16 @@ export function SignedOutView({
                         Use a different account
                       </button>
                     </div>
+
+                    <p className="text-[11px] text-[#64748B] text-center pt-1">
+                      Need help? Contact{' '}
+                      <a
+                        href="mailto:inbox2whatsapp.support@gmail.com"
+                        className="font-medium text-[#6D28D9] hover:underline"
+                      >
+                        inbox2whatsapp.support@gmail.com
+                      </a>
+                    </p>
                   </div>
                 ) : (
                   <div className="space-y-4">
@@ -417,6 +439,27 @@ export function SignedOutView({
                         </div>
                       </>
                     )}
+
+                    <p className="text-[11px] text-[#64748B] text-center pt-1 leading-relaxed">
+                      Review how your Gmail and WhatsApp data are handled in our{' '}
+                      <a
+                        href="/privacy"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          onOpenPrivacy();
+                        }}
+                        className="font-medium text-[#6D28D9] hover:underline"
+                      >
+                        Privacy Policy
+                      </a>
+                      . Support:{' '}
+                      <a
+                        href="mailto:inbox2whatsapp.support@gmail.com"
+                        className="font-medium text-[#6D28D9] hover:underline"
+                      >
+                        inbox2whatsapp.support@gmail.com
+                      </a>
+                    </p>
                   </div>
                 )}
               </div>
@@ -507,6 +550,25 @@ export function SignedOutView({
               <p className="text-sm text-[#64748B] leading-relaxed">
                 Your emails, AI summaries, push subscriptions, and WhatsApp session directories are keyed by your verified Firebase UID and never shared across accounts.
               </p>
+              <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                <a
+                  href="/privacy"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onOpenPrivacy();
+                  }}
+                  className="font-medium text-[#6D28D9] hover:underline"
+                >
+                  Read our full Privacy Policy
+                </a>
+                <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                <a
+                  href="mailto:inbox2whatsapp.support@gmail.com"
+                  className="font-medium text-[#6D28D9] hover:underline"
+                >
+                  inbox2whatsapp.support@gmail.com
+                </a>
+              </div>
             </div>
             <div className="md:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-6 text-sm">
               <div className="p-4 rounded-xl bg-[#F8F7FC] border border-[#E4E1EE]">
@@ -529,7 +591,28 @@ export function SignedOutView({
       <footer className="border-t border-[#E4E1EE] bg-[#F8F7FC]">
         <div className="max-w-6xl mx-auto px-6 py-6 flex flex-wrap items-center justify-between gap-4 text-xs text-[#64748B]">
           <span>inBox2Whatsapp — Multi-User AI Email to WhatsApp SaaS</span>
-          <span>Per-user isolated Gmail OAuth &amp; WhatsApp Web sessions</span>
+          <div className="flex flex-wrap items-center gap-4">
+            <span>
+              Support:{' '}
+              <a
+                href="mailto:inbox2whatsapp.support@gmail.com"
+                className="font-medium text-[#6D28D9] hover:underline"
+              >
+                inbox2whatsapp.support@gmail.com
+              </a>
+            </span>
+            <span aria-hidden="true">·</span>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                onOpenPrivacy();
+              }}
+              className="font-medium text-[#6D28D9] hover:underline"
+            >
+              Privacy Policy
+            </a>
+          </div>
         </div>
       </footer>
     </div>
