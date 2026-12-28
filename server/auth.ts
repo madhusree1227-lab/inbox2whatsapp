@@ -10,6 +10,7 @@ export interface AuthUserContext {
   uid: string;
   email: string;
   emailVerified: boolean;
+  isAdminClaim?: boolean;
   legacyGoogleSubIds: string[];
 }
 
@@ -150,6 +151,7 @@ export async function verifyFirebaseAuth(req: AuthenticatedRequest, res: Respons
       uid,
       email: typeof decoded.email === 'string' ? decoded.email : '',
       emailVerified: true,
+      isAdminClaim: (decoded as { admin?: unknown }).admin === true,
       legacyGoogleSubIds: extractLegacyGoogleSubIds(decoded),
     };
     next();
@@ -180,5 +182,60 @@ export function requireGmailAccessToken(req: AuthenticatedRequest, res: Response
     return;
   }
   req.gmailAccessToken = token;
+  next();
+}
+
+export function parseAdminEmails(rawEnv: string | undefined = process.env.ADMIN_EMAILS): string[] {
+  if (!rawEnv) return [];
+  return rawEnv
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.includes('@') && entry.length <= 254);
+}
+
+export function isAdminUser(
+  user: AuthUserContext | undefined,
+  rawAdminEmails: string | undefined = process.env.ADMIN_EMAILS
+): boolean {
+  if (!user || !user.emailVerified) return false;
+  if (user.isAdminClaim === true) return true;
+  const normalizedEmail = (user.email || '').trim().toLowerCase();
+  if (!normalizedEmail) return false;
+  const allowed = parseAdminEmails(rawAdminEmails);
+  return allowed.includes(normalizedEmail);
+}
+
+export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({
+      error: 'Authentication required. Please sign in.',
+      code: 'FIREBASE_AUTH_MISSING',
+    });
+    return;
+  }
+
+  if (user.isAdminClaim === true) {
+    next();
+    return;
+  }
+
+  const allowed = parseAdminEmails();
+  if (allowed.length === 0) {
+    res.status(403).json({
+      error: 'Administrator access is not configured. Set ADMIN_EMAILS in server environment variables.',
+      code: 'ADMIN_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  if (!isAdminUser(user)) {
+    res.status(403).json({
+      error: 'Administrator access is required for WhatsApp diagnostics.',
+      code: 'FORBIDDEN_ADMIN_ONLY',
+    });
+    return;
+  }
+
   next();
 }

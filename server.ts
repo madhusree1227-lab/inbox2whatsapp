@@ -4,6 +4,7 @@ import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import path from 'path';
 import { z } from 'zod';
 import {
+  requireAdmin,
   requireGmailAccessToken,
   VALID_USER_ID_RE,
   verifyFirebaseAuth,
@@ -14,6 +15,7 @@ import { fetchGmailMessagesBatch, fetchGmailProfile, fetchSingleGmailMessage, Gm
 import {
   connectWhatsApp,
   disconnectWhatsApp,
+  getWhatsAppAdminDiagnostics,
   getWhatsAppConfig,
   getWhatsAppQr,
   getWhatsAppStatus,
@@ -433,6 +435,53 @@ app.post(
     });
     const statusCode = result.confirmed ? 200 : result.status === 'unknown' ? 202 : 503;
     res.status(statusCode).json(result);
+  }
+);
+
+// --- Admin-only WhatsApp Worker & Network Diagnostics ---
+const adminDiagSchema = z.object({
+  runNetworkProbe: z.boolean().default(true),
+  runBrowserProbe: z.boolean().default(false),
+});
+
+app.get(
+  '/api/admin/whatsapp/diagnostics',
+  verifyFirebaseAuth,
+  requireAdmin,
+  whatsappUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const runNetworkProbe = req.query?.probeNetwork !== 'false';
+    const runBrowserProbe = req.query?.probeBrowser === 'true';
+    try {
+      const diagnostics = await getWhatsAppAdminDiagnostics({ runNetworkProbe, runBrowserProbe });
+      res.json(diagnostics);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to collect WhatsApp diagnostics.';
+      const status = message.includes('SERVICE_UNCONFIGURED') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/whatsapp/diagnostics',
+  verifyFirebaseAuth,
+  requireAdmin,
+  whatsappUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = adminDiagSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid diagnostic options.' });
+      return;
+    }
+    try {
+      const diagnostics = await getWhatsAppAdminDiagnostics(parsed.data);
+      res.json(diagnostics);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to collect WhatsApp diagnostics.';
+      const status = message.includes('SERVICE_UNCONFIGURED') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
   }
 );
 

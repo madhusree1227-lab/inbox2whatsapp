@@ -6,6 +6,7 @@ import {
   describeNonJsonResponse,
   extractWorkerErrorDetail,
   formatWorkerNetworkError,
+  getWhatsAppAdminDiagnostics,
   getWhatsAppConfig,
   getWhatsAppStatus,
   getWorkerRequestTimeoutMs,
@@ -390,5 +391,65 @@ test('formatWorkerNetworkError preserves AbortError timeout and underlying fetch
   assert.match(netMsg, /ECONNREFUSED/);
   assert.match(netMsg, /\[redacted\]/);
   assert.equal(netMsg.includes(secret), false);
+});
+
+test('getWhatsAppAdminDiagnostics sends X-Admin-Request header, returns worker payload, and redacts secret on error', async () => {
+  let rejectWithSecret = false;
+  let capturedHeaders: Record<string, string | string[] | undefined> = {};
+  let capturedBody = '';
+  const secret = 'd'.repeat(40);
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      capturedHeaders = req.headers;
+      capturedBody = Buffer.concat(chunks).toString('utf8');
+      if (rejectWithSecret) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end(`Forbidden with ${secret}`);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          capacity: { maxSessions: 1, recommendedMaxSessions: 1, overcommitted: false },
+          networkDiagnostic: { dns: { ok: true }, https: { ok: true, statusCode: 200 } },
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+
+  try {
+    process.env.WHATSAPP_SERVICE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.WHATSAPP_SERVICE_SECRET = secret;
+
+    const diag = await getWhatsAppAdminDiagnostics({ runNetworkProbe: true, runBrowserProbe: false });
+    assert.equal(capturedHeaders['x-admin-request'], 'true');
+    assert.equal(capturedHeaders.authorization, `Bearer ${secret}`);
+    assert.deepEqual(JSON.parse(capturedBody), { runNetworkProbe: true, runBrowserProbe: false });
+    assert.equal((diag.capacity as { recommendedMaxSessions: number }).recommendedMaxSessions, 1);
+
+    rejectWithSecret = true;
+    await assert.rejects(
+      () => getWhatsAppAdminDiagnostics(),
+      (err: Error) => {
+        assert.equal(err.message.includes(secret), false);
+        assert.match(err.message, /HTTP 403/);
+        return true;
+      }
+    );
+  } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 

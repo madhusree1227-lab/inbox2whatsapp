@@ -6,7 +6,8 @@ RUN apt-get update \
 
 ENV NODE_ENV=production \
     NODE_OPTIONS="--max-old-space-size=256" \
-    MAX_SESSIONS=5 \
+    MAX_SESSIONS=1 \
+    MAX_CONCURRENT_LAUNCHES=1 \
     PUPPETEER_SKIP_DOWNLOAD=true \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 

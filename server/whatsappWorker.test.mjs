@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -145,4 +146,133 @@ test('whatsapp-service enforces secret auth, strict multi-user isolation, and sa
   const secondBody = await secondMigrate.json();
   assert.equal(secondBody.migrated, false);
   assert.equal(secondBody.reason, 'target_already_exists');
+});
+
+test('whatsapp-service admin diagnostics checks auth, DNS/HTTP target connectivity, redacts cookies/secrets, and preserves sessions', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-worker-admin-diag-'));
+  const sessionDir = path.join(tmpDir, 'sessions');
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+
+  // Seed Account A's persisted LocalAuth directory so we can prove diagnostics never touch it.
+  const accountAUid = 'accountA_uid_001';
+  fs.mkdirSync(path.join(sessionDir, `session-${accountAUid}`), { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, `session-${accountAUid}`, 'Default'), 'account-a-localauth-state');
+  fs.writeFileSync(path.join(sessionDir, `active-${accountAUid}`), '');
+
+  let targetMode = 'ok';
+  const targetServer = http.createServer((_req, res) => {
+    if (targetMode === 'blocked') {
+      res.writeHead(403, {
+        'Content-Type': 'text/html',
+        Server: 'cloudflare',
+        'Set-Cookie': 'session_cookie=super-secret-cookie-value; HttpOnly',
+      });
+      res.end('<html><head><title>Just a moment...</title></head><body>Blocked</body></html>');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      Server: 'proxygen',
+      'Set-Cookie': 'wa_token=sensitive-cookie-value; HttpOnly',
+    });
+    res.end('<html><head><title>WhatsApp Web Mock</title></head><body>OK</body></html>');
+  });
+  await new Promise((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
+  const targetPort = targetServer.address().port;
+
+  const port = await getFreePort();
+  const secret = 'admin-diag-secret-at-least-32-chars-long';
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, [path.resolve(process.cwd(), 'whatsapp-service/server.js')], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      SESSION_DIR: sessionDir,
+      WA_RUNTIME_DIR: runtimeDir,
+      WHATSAPP_SERVICE_SECRET: secret,
+      MAX_SESSIONS: '1',
+      WA_DIAG_PROBE_URL: `http://127.0.0.1:${targetPort}/`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await new Promise((resolve) => targetServer.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await waitForHealth(baseUrl);
+
+  // 1. Admin diagnostic endpoint rejects unauthenticated callers (401)
+  const unauthAdmin = await fetch(`${baseUrl}/internal/admin/whatsapp/diagnostics`);
+  assert.equal(unauthAdmin.status, 401);
+
+  // 2. Authenticated worker call without X-Admin-Request header is rejected (403)
+  const noAdminHeader = await fetch(`${baseUrl}/internal/admin/whatsapp/diagnostics`, {
+    headers: { Authorization: `Bearer ${secret}` },
+  });
+  assert.equal(noAdminHeader.status, 403);
+
+  // 3. Valid admin diagnostic call probes DNS + HTTP and redacts cookies/secrets
+  const okRes = await fetch(`${baseUrl}/internal/admin/whatsapp/diagnostics`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'X-Admin-Request': 'true',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ runNetworkProbe: true, runBrowserProbe: false }),
+  });
+  assert.equal(okRes.status, 200);
+  const okRaw = await okRes.text();
+  assert.equal(okRaw.includes('sensitive-cookie-value'), false);
+  assert.equal(okRaw.includes(secret), false);
+  const okBody = JSON.parse(okRaw);
+
+  assert.equal(okBody.capacity.maxSessions, 1);
+  assert.equal(okBody.capacity.maxConcurrentLaunches, 1);
+  assert.equal(okBody.timeouts.authTimeoutMs, 90000);
+  assert.equal(okBody.storage.persistedProfileCount, 1);
+  assert.equal(okBody.networkDiagnostic.dns.ok, true);
+  assert.equal(okBody.networkDiagnostic.dns.hostname, '127.0.0.1');
+  assert.equal(okBody.networkDiagnostic.https.ok, true);
+  assert.equal(okBody.networkDiagnostic.https.statusCode, 200);
+  assert.equal(okBody.networkDiagnostic.https.titleSnippet, 'WhatsApp Web Mock');
+  assert.equal(okBody.networkDiagnostic.https.challengeOrBlockDetected, false);
+  assert.equal(okBody.browserDiagnostic, null);
+
+  // 4. Detects HTTP 403 / challenge block cleanly without exposing Set-Cookie
+  targetMode = 'blocked';
+  const blockedRes = await fetch(`${baseUrl}/internal/admin/whatsapp/diagnostics`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'X-Admin-Request': 'true',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ runNetworkProbe: true, runBrowserProbe: false }),
+  });
+  assert.equal(blockedRes.status, 200);
+  const blockedRaw = await blockedRes.text();
+  assert.equal(blockedRaw.includes('super-secret-cookie-value'), false);
+  const blockedBody = JSON.parse(blockedRaw);
+  assert.equal(blockedBody.networkDiagnostic.https.ok, false);
+  assert.equal(blockedBody.networkDiagnostic.https.statusCode, 403);
+  assert.equal(blockedBody.networkDiagnostic.https.challengeOrBlockDetected, true);
+
+  // 5. Account A's persisted LocalAuth directory and active marker remain completely untouched
+  assert.equal(
+    fs.readFileSync(path.join(sessionDir, `session-${accountAUid}`, 'Default'), 'utf8'),
+    'account-a-localauth-state'
+  );
+  assert.equal(fs.existsSync(path.join(sessionDir, `active-${accountAUid}`)), true);
 });

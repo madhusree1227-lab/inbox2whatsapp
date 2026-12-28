@@ -4,6 +4,9 @@ import type { NextFunction, Response } from 'express';
 import {
   extractLegacyGoogleSubIds,
   findSpoofedUserId,
+  isAdminUser,
+  parseAdminEmails,
+  requireAdmin,
   requireGmailAccessToken,
   VALID_USER_ID_RE,
   verifyFirebaseAuth,
@@ -126,4 +129,98 @@ test('requireGmailAccessToken enforces X-Gmail-Access-Token header without touch
   requireGmailAccessToken(req, ok.res, next);
   assert.equal(nextCalled, true);
   assert.equal(req.gmailAccessToken, 'ya29.a0AfH6SMValidLookingTokenString12345');
+});
+
+test('parseAdminEmails and isAdminUser enforce verified admin allowlist or custom claim', () => {
+  assert.deepEqual(parseAdminEmails(' Admin@Example.com , invalid, ops@example.com '), [
+    'admin@example.com',
+    'ops@example.com',
+  ]);
+
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'ADMIN@example.com', emailVerified: true, legacyGoogleSubIds: [] },
+      'admin@example.com'
+    ),
+    true
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'admin@example.com', emailVerified: false, legacyGoogleSubIds: [] },
+      'admin@example.com'
+    ),
+    false
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u2', email: 'user@example.com', emailVerified: true, isAdminClaim: true, legacyGoogleSubIds: [] },
+      ''
+    ),
+    true
+  );
+});
+
+test('requireAdmin fails closed when unconfigured and rejects non-admin users with 403', () => {
+  const prevAdminEmails = process.env.ADMIN_EMAILS;
+  try {
+    delete process.env.ADMIN_EMAILS;
+    let nextCalled = false;
+    const next: NextFunction = () => {
+      nextCalled = true;
+    };
+
+    const unauth = createMockResponse();
+    requireAdmin({} as AuthenticatedRequest, unauth.res, next);
+    assert.equal(nextCalled, false);
+    assert.equal(unauth.getStatus(), 401);
+
+    const unconfigured = createMockResponse();
+    requireAdmin(
+      {
+        authUser: { uid: 'u1', email: 'admin@example.com', emailVerified: true, legacyGoogleSubIds: [] },
+      } as unknown as AuthenticatedRequest,
+      unconfigured.res,
+      next
+    );
+    assert.equal(nextCalled, false);
+    assert.equal(unconfigured.getStatus(), 403);
+    assert.equal(unconfigured.getBody().code, 'ADMIN_NOT_CONFIGURED');
+
+    process.env.ADMIN_EMAILS = 'admin@example.com';
+    const nonAdmin = createMockResponse();
+    requireAdmin(
+      {
+        authUser: { uid: 'u2', email: 'other@example.com', emailVerified: true, legacyGoogleSubIds: [] },
+      } as unknown as AuthenticatedRequest,
+      nonAdmin.res,
+      next
+    );
+    assert.equal(nextCalled, false);
+    assert.equal(nonAdmin.getStatus(), 403);
+    assert.equal(nonAdmin.getBody().code, 'FORBIDDEN_ADMIN_ONLY');
+
+    const okAdmin = createMockResponse();
+    requireAdmin(
+      {
+        authUser: { uid: 'u1', email: 'Admin@Example.com', emailVerified: true, legacyGoogleSubIds: [] },
+      } as unknown as AuthenticatedRequest,
+      okAdmin.res,
+      next
+    );
+    assert.equal(nextCalled, true);
+
+    nextCalled = false;
+    const okClaim = createMockResponse();
+    requireAdmin(
+      {
+        authUser: { uid: 'u3', email: 'other@example.com', emailVerified: true, isAdminClaim: true, legacyGoogleSubIds: [] },
+      } as unknown as AuthenticatedRequest,
+      okClaim.res,
+      next
+    );
+    assert.equal(nextCalled, true);
+  } finally {
+    if (prevAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
+    else process.env.ADMIN_EMAILS = prevAdminEmails;
+  }
 });

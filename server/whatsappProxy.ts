@@ -700,3 +700,84 @@ export async function migrateLegacyWhatsAppSession(
   }
 }
 
+export async function getWhatsAppAdminDiagnostics(options: {
+  runNetworkProbe?: boolean;
+  runBrowserProbe?: boolean;
+} = {}): Promise<Record<string, unknown>> {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.configured || !cfg.baseUrl) {
+    throw new Error(cfg.configError || 'SERVICE_UNCONFIGURED');
+  }
+  if (cfg.configError) {
+    throw new Error(cfg.configError);
+  }
+
+  const runNetworkProbe = options.runNetworkProbe !== false;
+  const runBrowserProbe = options.runBrowserProbe === true;
+  const timeoutMs = runBrowserProbe ? 55000 : 20000;
+  const path = '/internal/admin/whatsapp/diagnostics';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${cfg.baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.secret}`,
+        'X-Admin-Request': 'true',
+      },
+      body: JSON.stringify({ runNetworkProbe, runBrowserProbe }),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text();
+    if (!res.ok) {
+      throw new Error(redactSecret(extractWorkerErrorDetail(res.status, rawText, path, cfg.baseUrl), cfg.secret));
+    }
+    if (!rawText.trim()) {
+      throw new Error(
+        describeNonJsonResponse({
+          status: res.status,
+          contentType: res.headers.get('content-type') || '',
+          baseUrl: cfg.baseUrl,
+          finalUrl: res.url,
+          redirected: res.redirected,
+          rawBody: rawText,
+          path,
+          secret: cfg.secret,
+        })
+      );
+    }
+    try {
+      return JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      throw new Error(
+        describeNonJsonResponse({
+          status: res.status,
+          contentType: res.headers.get('content-type') || '',
+          baseUrl: cfg.baseUrl,
+          finalUrl: res.url,
+          redirected: res.redirected,
+          rawBody: rawText,
+          path,
+          secret: cfg.secret,
+        })
+      );
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.startsWith('WhatsApp worker') ||
+      msg.startsWith('WHATSAPP_SERVICE_URL') ||
+      msg === 'SERVICE_UNCONFIGURED'
+    ) {
+      throw err;
+    }
+    throw new Error(formatWorkerNetworkError(err, cfg.baseUrl, path, timeoutMs, cfg.secret));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+

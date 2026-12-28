@@ -5,7 +5,11 @@
 // with one WhatsApp session per app user.
 
 const crypto = require('node:crypto');
+const dns = require('node:dns');
 const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const os = require('node:os');
 const path = require('node:path');
 const { monitorEventLoopDelay } = require('node:perf_hooks');
 const express = require('express');
@@ -25,12 +29,16 @@ const parsedPort = Number(process.env.PORT);
 const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 8080;
 // start.mjs binds the worker to WORKER_PORT when sharing a container with the web app.
 const HOST = (process.env.HOST || '').trim() || '0.0.0.0';
-const rawMaxSessions = Number(process.env.MAX_SESSIONS || 5);
-const MAX_SESSIONS = Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1 ? Math.floor(rawMaxSessions) : 5;
-const rawMaxConcurrentLaunches = Number(process.env.MAX_CONCURRENT_LAUNCHES || 2);
+const rawMaxSessionsEnv = process.env.MAX_SESSIONS;
+const parsedMaxSessions = Number(rawMaxSessionsEnv);
+const MAX_SESSIONS =
+  rawMaxSessionsEnv !== undefined && rawMaxSessionsEnv !== '' && Number.isFinite(parsedMaxSessions) && parsedMaxSessions >= 1
+    ? Math.floor(parsedMaxSessions)
+    : 5;
+const rawMaxConcurrentLaunches = Number(process.env.MAX_CONCURRENT_LAUNCHES || 1);
 const MAX_CONCURRENT_LAUNCHES = Math.max(
   1,
-  Math.min(MAX_SESSIONS, Number.isFinite(rawMaxConcurrentLaunches) ? Math.floor(rawMaxConcurrentLaunches) : 2)
+  Math.min(MAX_SESSIONS, Number.isFinite(rawMaxConcurrentLaunches) ? Math.floor(rawMaxConcurrentLaunches) : 1)
 );
 const SESSION_DIR = path.resolve(
   process.env.SESSION_DIR ||
@@ -48,6 +56,7 @@ const BASE_RECONNECT_DELAY_MS = 15 * 1000;
 const MAX_RECONNECT_DELAY_MS = 5 * 60 * 1000;
 const STABILITY_WINDOW_MS = 60 * 1000;
 const MAX_STDERR_LINES = 20;
+const MAX_DIAG_EVENTS = 10;
 const MAX_MESSAGE_LENGTH = 4096;
 const USER_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const rawProtocolTimeout = Number(process.env.PUPPETEER_PROTOCOL_TIMEOUT_MS || 120000);
@@ -61,6 +70,7 @@ const AUTH_TIMEOUT_MS =
 const rawChromeOldSpace = Number(process.env.CHROME_MAX_OLD_SPACE_MB || 448);
 const CHROME_MAX_OLD_SPACE_MB =
   Number.isFinite(rawChromeOldSpace) && rawChromeOldSpace >= 256 ? Math.floor(rawChromeOldSpace) : 448;
+const DEFAULT_WHATSAPP_WEB_URL = 'https://web.whatsapp.com/';
 
 for (const dir of [SESSION_DIR, RUNTIME_BASE_DIR]) {
   try {
@@ -170,12 +180,53 @@ function sanitizeDiagText(raw) {
   return String(raw || '')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/(secret|token|authorization|password|cookie)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/(secret|token|authorization|password|cookie|set-cookie|qr|wa\w*key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
     .replace(/\b(session|active)-[a-zA-Z0-9_-]+/g, '$1-[redacted]')
     .replace(/\+\d[\d\s-]{6,}/g, '[redacted-phone]')
     .replace(/\b\d{10,}\b/g, '[redacted-id]')
     .trim()
-    .slice(0, 200);
+    .slice(0, 220);
+}
+
+function sanitizeDiagUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 160);
+  } catch {
+    return 'unknown-url';
+  }
+}
+
+function hashUserTag(userId) {
+  return crypto.createHash('sha256').update(String(userId || '')).digest('hex').slice(0, 8);
+}
+
+function resolveDiagTargetUrl() {
+  if (process.env.NODE_ENV === 'test' && process.env.WA_DIAG_PROBE_URL) {
+    try {
+      const parsed = new URL(process.env.WA_DIAG_PROBE_URL);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (host === '127.0.0.1' || host === 'localhost' || host === '::1')
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // Ignore invalid test override and fall through to production URL
+    }
+  }
+  return DEFAULT_WHATSAPP_WEB_URL;
+}
+
+function resolvePuppeteerModule() {
+  try {
+    const wwebDir = path.dirname(require.resolve('whatsapp-web.js'));
+    const puppeteerEntry = require.resolve('puppeteer', { paths: [__dirname, wwebDir] });
+    return require(puppeteerEntry);
+  } catch {
+    return null;
+  }
 }
 
 function readTextFileSafe(filePath) {
@@ -362,6 +413,40 @@ function getNodeDiag() {
   };
 }
 
+function assessCapacity(cg, configuredMax = MAX_SESSIONS, activeCount = runningCount()) {
+  const limitMb = cg && typeof cg.maxMb === 'number' ? cg.maxMb : null;
+  let recommendedMaxSessions = null;
+  let recommendationReason = 'No fixed cgroup memory limit detected.';
+
+  if (limitMb !== null) {
+    if (limitMb < 1400) {
+      recommendedMaxSessions = 1;
+      recommendationReason = `Container memory limit (~${limitMb} MB) supports at most 1 active Chromium session cleanly (observed ~450-900 MB RSS each). Set MAX_SESSIONS=1 so idle accounts hibernate on disk with LocalAuth preserved, or upgrade RAM to >=2048 MB for 2 concurrent sessions.`;
+    } else if (limitMb < 2500) {
+      recommendedMaxSessions = 2;
+      recommendationReason = `Container memory limit (~${limitMb} MB) supports up to 2 concurrent Chromium sessions.`;
+    } else if (limitMb < 4000) {
+      recommendedMaxSessions = 3;
+      recommendationReason = `Container memory limit (~${limitMb} MB) supports up to 3 concurrent Chromium sessions.`;
+    } else {
+      recommendedMaxSessions = 5;
+      recommendationReason = `Container memory limit (~${limitMb} MB) supports up to 5 concurrent Chromium sessions.`;
+    }
+  }
+
+  const overcommitted = recommendedMaxSessions !== null && configuredMax > recommendedMaxSessions;
+  return {
+    maxSessions: configuredMax,
+    activeSessions: activeCount,
+    maxConcurrentLaunches: MAX_CONCURRENT_LAUNCHES,
+    activeLaunches,
+    launchQueueLength: launchWaitQueue.length,
+    recommendedMaxSessions,
+    overcommitted,
+    recommendationReason,
+  };
+}
+
 function getRuntimeDiag() {
   const node = getNodeDiag();
   const chrome = readChromiumProcessSummary();
@@ -400,6 +485,11 @@ function pushStderrLine(session, rawLine) {
   }
 }
 
+function pushDiagItem(arr, item) {
+  if (!Array.isArray(arr) || arr.length >= MAX_DIAG_EVENTS) return;
+  arr.push(item);
+}
+
 function dumpStderrTail(session, reason) {
   if (!session.stderrTail || session.stderrTail.length === 0) {
     log(session.userId, `chromium_stderr reason=${reason} lines=0`);
@@ -409,6 +499,409 @@ function dumpStderrTail(session, reason) {
     session.userId,
     `chromium_stderr reason=${reason} lines=${session.stderrTail.length}: ${session.stderrTail.join(' | ')}`
   );
+}
+
+async function probeWhatsAppNetworkConnectivity(targetUrl = resolveDiagTargetUrl()) {
+  const parsed = new URL(targetUrl);
+  const hostname = parsed.hostname;
+  const dnsStartedAt = Date.now();
+  const dnsResult = {
+    hostname,
+    ok: false,
+    durationMs: 0,
+    addressCount: 0,
+    families: [],
+    ipv4Count: null,
+    ipv6Count: null,
+    errorCode: null,
+    errorMessage: null,
+  };
+
+  try {
+    const records = await dns.promises.lookup(hostname, { all: true });
+    dnsResult.ok = records.length > 0;
+    dnsResult.addressCount = records.length;
+    dnsResult.families = Array.from(new Set(records.map((r) => r.family)));
+  } catch (err) {
+    dnsResult.errorCode = err?.code || null;
+    dnsResult.errorMessage = sanitizeDiagText(err?.message || err);
+  } finally {
+    dnsResult.durationMs = Date.now() - dnsStartedAt;
+  }
+
+  if (hostname === 'web.whatsapp.com') {
+    const [v4, v6] = await Promise.allSettled([
+      dns.promises.resolve4(hostname),
+      dns.promises.resolve6(hostname),
+    ]);
+    dnsResult.ipv4Count = v4.status === 'fulfilled' ? v4.value.length : 0;
+    dnsResult.ipv6Count = v6.status === 'fulfilled' ? v6.value.length : 0;
+  }
+
+  const httpStartedAt = Date.now();
+  const httpResult = await new Promise((resolve) => {
+    const clientMod = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    let dnsMs = null;
+    let connectMs = null;
+    let tlsMs = null;
+    let ttfbMs = null;
+    let tlsProtocol = null;
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        url: sanitizeDiagUrl(targetUrl),
+        ok: false,
+        statusCode: null,
+        httpVersion: null,
+        tlsProtocol,
+        contentType: null,
+        serverHeader: null,
+        redirectLocation: null,
+        titleSnippet: null,
+        challengeOrBlockDetected: false,
+        timingsMs: {
+          dnsMs,
+          connectMs,
+          tlsMs,
+          ttfbMs,
+          totalMs: Date.now() - httpStartedAt,
+        },
+        errorCode: null,
+        errorMessage: null,
+        ...payload,
+      });
+    };
+
+    const req = clientMod.request(
+      targetUrl,
+      {
+        method: 'GET',
+        timeout: 10000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      },
+      (res) => {
+        ttfbMs = Date.now() - httpStartedAt;
+        const statusCode = res.statusCode || 0;
+        const contentType = String(res.headers['content-type'] || '').split(';')[0].trim() || null;
+        const serverHeader = res.headers.server ? sanitizeDiagText(String(res.headers.server)) : null;
+        const redirectLocation = res.headers.location ? sanitizeDiagUrl(res.headers.location) : null;
+        let snippet = '';
+
+        res.on('data', (chunk) => {
+          if (snippet.length < 4096) {
+            snippet += chunk.toString('utf8', 0, Math.min(chunk.length, 4096 - snippet.length));
+          } else {
+            res.destroy();
+          }
+        });
+
+        const finalizeRes = () => {
+          const titleMatch = snippet.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          const titleSnippet = titleMatch?.[1] ? sanitizeDiagText(titleMatch[1].replace(/<[^>]+>/g, ' ')) : null;
+          const blocked =
+            statusCode === 403 ||
+            statusCode === 429 ||
+            /just a moment|access denied|attention required|blocked|captcha/i.test(titleSnippet || '');
+          finish({
+            ok: statusCode >= 200 && statusCode < 400 && !blocked,
+            statusCode,
+            httpVersion: res.httpVersion || null,
+            contentType,
+            serverHeader,
+            redirectLocation,
+            titleSnippet,
+            challengeOrBlockDetected: blocked,
+          });
+        };
+
+        res.once('end', finalizeRes);
+        res.once('close', finalizeRes);
+        res.once('error', (err) => {
+          finish({
+            statusCode,
+            errorCode: err?.code || null,
+            errorMessage: sanitizeDiagText(err?.message || err),
+          });
+        });
+      }
+    );
+
+    req.on('socket', (socket) => {
+      socket.once('lookup', () => {
+        dnsMs = Date.now() - httpStartedAt;
+      });
+      socket.once('connect', () => {
+        connectMs = Date.now() - httpStartedAt;
+      });
+      socket.once('secureConnect', () => {
+        tlsMs = Date.now() - httpStartedAt;
+        tlsProtocol = typeof socket.getProtocol === 'function' ? socket.getProtocol() : null;
+      });
+    });
+
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error('HTTPS connectivity check timed out after 10s'), { code: 'ETIMEDOUT' }));
+    });
+
+    req.on('error', (err) => {
+      finish({
+        errorCode: err?.code || null,
+        errorMessage: sanitizeDiagText(err?.message || err),
+      });
+    });
+
+    req.end();
+  });
+
+  console.log(
+    `[admin_net_diag] host=${dnsResult.hostname} dnsOk=${dnsResult.ok} dnsMs=${dnsResult.durationMs} ipv4=${dnsResult.ipv4Count ?? 'n/a'} ipv6=${dnsResult.ipv6Count ?? 'n/a'} httpOk=${httpResult.ok} status=${httpResult.statusCode ?? 'err'} ttfbMs=${httpResult.timingsMs.ttfbMs ?? 'n/a'} totalMs=${httpResult.timingsMs.totalMs} tls=${httpResult.tlsProtocol ?? 'none'}`
+  );
+
+  return {
+    checkedAt: new Date().toISOString(),
+    targetUrl: sanitizeDiagUrl(targetUrl),
+    dns: dnsResult,
+    https: httpResult,
+  };
+}
+
+async function probeChromiumWhatsAppNavigation(targetUrl = resolveDiagTargetUrl()) {
+  const cg = readCgroupMemory();
+  const chrome = readChromiumProcessSummary();
+  const activeCount = runningCount();
+  const limitMb = cg && typeof cg.maxMb === 'number' ? cg.maxMb : null;
+  const usedRatio = limitMb && limitMb > 0 ? cg.currentMb / limitMb : null;
+  const forceProbe = process.env.NODE_ENV === 'test' && process.env.WA_DIAG_ALLOW_PROBE === 'true';
+
+  if (
+    !forceProbe &&
+    ((limitMb !== null && limitMb <= 1200 && (activeCount > 0 || activeLaunches > 0)) ||
+      (usedRatio !== null && usedRatio >= 0.72))
+  ) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'insufficient_memory_headroom',
+      message: `Skipped isolated Chromium probe to protect active sessions from OOM exhaustion (cgUsed=${cg.currentMb}/${limitMb} MB, activeSessions=${activeCount}).`,
+      checkedAt: new Date().toISOString(),
+      memoryAtCheck: { cgroup: cg, chromium: chrome, activeSessions: activeCount },
+    };
+  }
+
+  const puppeteer = resolvePuppeteerModule();
+  if (!puppeteer) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'puppeteer_unavailable',
+      message: 'Puppeteer module could not be resolved for standalone navigation probe.',
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  const isLowMemContainer = Boolean(limitMb !== null && limitMb <= 1200);
+  const probeRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-admin-probe-'));
+  const probeProfileDir = path.join(probeRootDir, 'profile');
+  const probeCacheDir = path.join(probeRootDir, 'cache');
+  const probeConfigDir = path.join(probeRootDir, 'config');
+  for (const dir of [probeProfileDir, probeCacheDir, probeConfigDir]) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  return withLaunchSlot(async () => {
+    const startedAt = Date.now();
+    let browser = null;
+    let proc = null;
+    const requestFailures = [];
+    const httpErrors = [];
+    let consoleErrorCount = 0;
+    let pageErrorCount = 0;
+    let lastPageError = null;
+    let launchMs = null;
+    let domContentLoadedMs = null;
+    let loadMs = null;
+    let pageState = null;
+
+    try {
+      browser = await puppeteer.launch({
+        headless: true,
+        dumpio: false,
+        userDataDir: probeProfileDir,
+        defaultViewport: { width: 800, height: 600, deviceScaleFactor: 1 },
+        executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+        protocolTimeout: 45000,
+        env: {
+          ...process.env,
+          XDG_CACHE_HOME: probeCacheDir,
+          XDG_CONFIG_HOME: probeConfigDir,
+        },
+        args: buildChromiumArgs(isLowMemContainer),
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+      });
+      proc = browser.process?.() || null;
+      launchMs = Date.now() - startedAt;
+
+      const page = (await browser.pages())[0] || (await browser.newPage());
+      await page.setUserAgent(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+      );
+
+      page.once('domcontentloaded', () => {
+        domContentLoadedMs = Date.now() - startedAt;
+      });
+      page.once('load', () => {
+        loadMs = Date.now() - startedAt;
+      });
+      page.on('requestfailed', (req) => {
+        pushDiagItem(requestFailures, {
+          resourceType: req.resourceType?.() || 'other',
+          url: sanitizeDiagUrl(req.url()),
+          errorText: sanitizeDiagText(req.failure?.()?.errorText || 'failed'),
+        });
+      });
+      page.on('response', (res) => {
+        if (res.status() >= 400) {
+          pushDiagItem(httpErrors, {
+            resourceType: res.request?.()?.resourceType?.() || 'other',
+            status: res.status(),
+            url: sanitizeDiagUrl(res.url()),
+          });
+        }
+      });
+      page.on('console', (msg) => {
+        if (msg.type?.() === 'error') consoleErrorCount += 1;
+      });
+      page.on('pageerror', (err) => {
+        pageErrorCount += 1;
+        lastPageError = sanitizeDiagText(err?.message || err);
+      });
+
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+
+      const appWaitStarted = Date.now();
+      const deadline = appWaitStarted + 15000;
+      while (Date.now() < deadline) {
+        pageState = await page
+          .evaluate(() => {
+            let waSocketState = null;
+            try {
+              waSocketState = window.require?.('WAWebSocketModel')?.Socket?.state || null;
+            } catch {
+              waSocketState = null;
+            }
+            return {
+              finalOrigin: window.location?.origin || null,
+              title: (document.title || '').slice(0, 80),
+              documentReadyState: document.readyState || null,
+              hasDebugVersion: Boolean(window.Debug?.VERSION),
+              waSocketState: typeof waSocketState === 'string' ? waSocketState : null,
+            };
+          })
+          .catch(() => null);
+
+        if (
+          pageState?.waSocketState &&
+          !['OPENING', 'UNLAUNCHED', 'PAIRING'].includes(pageState.waSocketState)
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 400));
+      }
+
+      const totalMs = Date.now() - startedAt;
+      const reachedWhatsAppSocketState = Boolean(
+        pageState?.waSocketState && !['OPENING', 'UNLAUNCHED', 'PAIRING'].includes(pageState.waSocketState)
+      );
+      const result = {
+        ok: reachedWhatsAppSocketState || (targetUrl !== DEFAULT_WHATSAPP_WEB_URL && domContentLoadedMs !== null),
+        skipped: false,
+        checkedAt: new Date().toISOString(),
+        targetUrl: sanitizeDiagUrl(targetUrl),
+        timingsMs: {
+          launchMs,
+          domContentLoadedMs,
+          loadMs,
+          totalMs,
+        },
+        pageSummary: pageState,
+        requestFailures,
+        httpErrors,
+        consoleErrorCount,
+        pageErrorCount,
+        lastPageError,
+        memoryAfterProbe: {
+          cgroup: readCgroupMemory(),
+          chromium: readChromiumProcessSummary(),
+          node: getNodeDiag(),
+        },
+      };
+      console.log(
+        `[admin_browser_diag] ok=${result.ok} launchMs=${launchMs} domMs=${domContentLoadedMs ?? 'n/a'} loadMs=${loadMs ?? 'n/a'} totalMs=${totalMs} waState=${pageState?.waSocketState ?? 'none'} reqFails=${requestFailures.length} httpErrs=${httpErrors.length}`
+      );
+      return result;
+    } catch (err) {
+      const msg = sanitizeDiagText(err?.message || err);
+      console.warn(`[admin_browser_diag] failed elapsedMs=${Date.now() - startedAt}: ${msg}`);
+      return {
+        ok: false,
+        skipped: false,
+        checkedAt: new Date().toISOString(),
+        targetUrl: sanitizeDiagUrl(targetUrl),
+        timingsMs: {
+          launchMs,
+          domContentLoadedMs,
+          loadMs,
+          totalMs: Date.now() - startedAt,
+        },
+        pageSummary: pageState,
+        requestFailures,
+        httpErrors,
+        consoleErrorCount,
+        pageErrorCount,
+        lastPageError,
+        error: msg,
+        memoryAfterProbe: {
+          cgroup: readCgroupMemory(),
+          chromium: readChromiumProcessSummary(),
+          node: getNodeDiag(),
+        },
+      };
+    } finally {
+      const childPids = typeof proc?.pid === 'number' ? collectDescendantPids(proc.pid) : [];
+      if (browser) {
+        await Promise.race([
+          browser.close().catch(() => {}),
+          new Promise((r) => setTimeout(r, 4000).unref()),
+        ]);
+      }
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Ignore exit race
+        }
+      }
+      for (const childPid of childPids) {
+        if (isPidAlive(childPid)) {
+          try {
+            process.kill(childPid, 'SIGKILL');
+          } catch {
+            // Ignore exit race
+          }
+        }
+      }
+      fs.rmSync(probeRootDir, { recursive: true, force: true });
+    }
+  });
 }
 
 function waitForProcessExit(proc, timeoutMs) {
@@ -594,13 +1087,48 @@ function end(session, status, message, error = null) {
   });
 }
 
+function attachPageDiagnostics(session, client) {
+  if (session.pageDiagAttached) return;
+  const page = client.pupPage;
+  if (!page) return;
+  session.pageDiagAttached = true;
+  session.timings.pageAttachedMs = Date.now() - session.launchStartedAt;
+
+  page.once('domcontentloaded', () => {
+    if (session.closed) return;
+    session.timings.domContentLoadedMs = Date.now() - session.launchStartedAt;
+    log(session.userId, `page_domcontentloaded elapsedMs=${session.timings.domContentLoadedMs}`);
+  });
+  page.once('load', () => {
+    if (session.closed) return;
+    session.timings.loadMs = Date.now() - session.launchStartedAt;
+    log(session.userId, `page_load elapsedMs=${session.timings.loadMs}`);
+  });
+  page.on('requestfailed', (req) => {
+    if (session.closed) return;
+    pushDiagItem(session.failedRequests, {
+      resourceType: req.resourceType?.() || 'other',
+      url: sanitizeDiagUrl(req.url()),
+      errorText: sanitizeDiagText(req.failure?.()?.errorText || 'failed'),
+    });
+  });
+  page.on('response', (res) => {
+    if (session.closed || res.status() < 400) return;
+    pushDiagItem(session.httpErrorResponses, {
+      resourceType: res.request?.()?.resourceType?.() || 'other',
+      status: res.status(),
+      url: sanitizeDiagUrl(res.url()),
+    });
+  });
+}
+
 function attachProcessDiagnostics(session, client) {
+  attachPageDiagnostics(session, client);
   if (session.processDiagAttached) return;
   const proc = client.pupBrowser?.process?.();
   if (!proc) return;
   session.processDiagAttached = true;
-  clearInterval(session.stderrWatcher);
-  session.stderrWatcher = null;
+  session.timings.browserAttachedMs = Date.now() - session.launchStartedAt;
   if (proc.stderr) {
     let remainder = '';
     proc.stderr.setEncoding('utf8');
@@ -627,7 +1155,10 @@ function attachProcessDiagnostics(session, client) {
       dumpStderrTail(session, `exit_code_${code ?? 'null'}_sig_${signal || 'none'}`);
     }
   });
-  log(session.userId, `browser_launched_diag pid=${proc.pid} ${getRuntimeDiag()}`);
+  log(
+    session.userId,
+    `browser_launched_diag pid=${proc.pid} browserAttachMs=${session.timings.browserAttachedMs} ${getRuntimeDiag()}`
+  );
 }
 
 function buildChromiumArgs(isLowMemContainer) {
@@ -700,6 +1231,7 @@ function start(userId, attempts = 0) {
     stable: false,
     teardownExpected: false,
     processDiagAttached: false,
+    pageDiagAttached: false,
     launchOomKill: launchCg?.oomKill ?? null,
     launchStartedAt,
     restarting: false,
@@ -709,6 +1241,18 @@ function start(userId, attempts = 0) {
     stabilityTimer: null,
     stderrWatcher: null,
     stderrTail: [],
+    failedRequests: [],
+    httpErrorResponses: [],
+    timings: {
+      launchSlotWaitMs: null,
+      browserAttachedMs: null,
+      pageAttachedMs: null,
+      domContentLoadedMs: null,
+      loadMs: null,
+      firstQrMs: null,
+      readyMs: null,
+    },
+    lastDiagSummary: null,
     lastCrashReason: null,
     client: null,
     accountName: null,
@@ -770,22 +1314,26 @@ function start(userId, attempts = 0) {
   });
   session.client = client;
 
-  // Watch briefly for pupBrowser so stderr and early exit output are captured during initialize().
+  // Watch briefly for pupBrowser/pupPage so stderr, page timings, and early errors are captured during initialize().
   const watchStart = Date.now();
   session.stderrWatcher = setInterval(() => {
-    if (session.closed || session.processDiagAttached || Date.now() - watchStart > 30000) {
+    const done = session.processDiagAttached && session.pageDiagAttached;
+    if (session.closed || done || Date.now() - watchStart > 45000) {
       clearInterval(session.stderrWatcher);
       session.stderrWatcher = null;
       return;
     }
     attachProcessDiagnostics(session, client);
-  }, 500);
+  }, 300);
   session.stderrWatcher.unref?.();
 
   client.on('qr', async (value) => {
     try {
       const qrCodeDataUrl = await QRCode.toDataURL(value, { width: 280, margin: 2 });
       if (session.closed || !['connecting', 'qr_ready'].includes(session.status)) return;
+      if (session.timings.firstQrMs === null) {
+        session.timings.firstQrMs = Date.now() - session.launchStartedAt;
+      }
       Object.assign(session, {
         status: 'qr_ready',
         qrCodeDataUrl,
@@ -793,7 +1341,7 @@ function start(userId, attempts = 0) {
         message: 'Scan this QR code with WhatsApp → Linked Devices → Link a Device.',
         error: null,
       });
-      log(userId, 'qr_ready');
+      log(userId, `qr_ready elapsedMs=${session.timings.firstQrMs}`);
     } catch (err) {
       end(session, 'error', 'Failed to generate WhatsApp QR code image.', err?.message || String(err));
     }
@@ -817,6 +1365,7 @@ function start(userId, attempts = 0) {
     session.restarting = false;
     session.restartingSince = null;
     session.stable = false;
+    session.timings.readyMs = Date.now() - session.launchStartedAt;
     update(session, 'connected', 'Personal WhatsApp connected and ready.');
     // Only reset retry counters after remaining connected continuously for STABILITY_WINDOW_MS.
     // Resetting immediately caused infinite crash-restart loops when Chromium died 2-10s after ready.
@@ -870,35 +1419,93 @@ function start(userId, attempts = 0) {
     end(session, 'disconnected', `Disconnected (${reason || 'closed'}). Click Connect to try again.`);
   });
 
-  const formatSessionError = (err) => {
+  const probeTimedOutPageState = async () => {
+    const page = client.pupPage;
+    if (!page || page.isClosed?.()) return null;
+    try {
+      return await Promise.race([
+        page.evaluate(() => {
+          let waSocketState = null;
+          try {
+            waSocketState = window.require?.('WAWebSocketModel')?.Socket?.state || null;
+          } catch {
+            waSocketState = null;
+          }
+          return {
+            origin: window.location?.origin || null,
+            readyState: document.readyState || null,
+            hasDebugVersion: Boolean(window.Debug?.VERSION),
+            waSocketState: typeof waSocketState === 'string' ? waSocketState : null,
+          };
+        }),
+        new Promise((r) => setTimeout(() => r(null), 1500).unref()),
+      ]);
+    } catch {
+      return null;
+    }
+  };
+
+  const formatSessionError = (err, likelyCause = null) => {
     const raw = err?.message || String(err || 'Unknown WhatsApp Web initialization error');
     const namePrefix = err?.name && !raw.includes(err.name) ? `${err.name}: ` : '';
     const detail = `${namePrefix}${raw}`;
+    const memHint =
+      likelyCause === 'memory_pressure'
+        ? ' Worker container memory appears saturated; set MAX_SESSIONS=1 on 1 GB containers or upgrade worker RAM.'
+        : likelyCause === 'network_or_websocket_stall'
+          ? ' WhatsApp Web failed to complete WebSocket/network startup from the worker; run admin network diagnostics.'
+          : ' Check worker memory/CPU or run admin diagnostics for web.whatsapp.com.';
     if (raw === 'auth timeout') {
-      return `WhatsApp Web did not finish loading within ${Math.round(AUTH_TIMEOUT_MS / 1000)}s (auth timeout). Check network access to web.whatsapp.com or worker CPU/memory and click Connect to retry.`;
+      return `WhatsApp Web did not finish loading within ${Math.round(AUTH_TIMEOUT_MS / 1000)}s (auth timeout).${memHint}`;
     }
     if (raw === 'ready timeout') {
       return 'WhatsApp Web authenticated, but the page bridge timed out after 30s (ready timeout). Click Reconnect Session to retry.';
     }
     if (/waiting failed:\s*\d+ms exceeded/i.test(raw)) {
-      return `WhatsApp Web timed out waiting for browser state (${detail}; authTimeoutMs=${AUTH_TIMEOUT_MS}). Check worker memory/CPU or network access to web.whatsapp.com and click Connect to retry.`;
+      return `WhatsApp Web timed out waiting for browser socket/QR state (${detail}; authTimeoutMs=${AUTH_TIMEOUT_MS}).${memHint}`;
     }
     return detail;
   };
 
-  const failed = (err) => {
+  const failed = async (err) => {
+    if (session.closed) return;
+    attachProcessDiagnostics(session, client);
+    const pageState = await probeTimedOutPageState();
+    const cg = readCgroupMemory();
+    const chrome = readChromiumProcessSummary();
+    const usedRatio = cg && typeof cg.maxMb === 'number' && cg.maxMb > 0 ? cg.currentMb / cg.maxMb : 0;
+    const likelyCause =
+      (isLowMemContainer && (usedRatio >= 0.78 || (chrome?.count ?? 0) > 1 || (chrome?.totalRssMb ?? 0) > 650))
+        ? 'memory_pressure'
+        : session.failedRequests.length > 0 || session.httpErrorResponses.length > 0 || pageState?.waSocketState === 'OPENING'
+          ? 'network_or_websocket_stall'
+          : 'unknown_initialization_timeout';
+    session.lastDiagSummary = {
+      at: new Date().toISOString(),
+      elapsedMs: Date.now() - session.launchStartedAt,
+      likelyCause,
+      timings: { ...session.timings },
+      pageState,
+      failedRequestsCount: session.failedRequests.length,
+      httpErrorsCount: session.httpErrorResponses.length,
+    };
+    log(
+      session.userId,
+      `init_failed_diag elapsedMs=${session.lastDiagSummary.elapsedMs} likelyCause=${likelyCause} waitQueueMs=${session.timings.launchSlotWaitMs ?? 'n/a'} browserMs=${session.timings.browserAttachedMs ?? 'n/a'} domMs=${session.timings.domContentLoadedMs ?? 'n/a'} loadMs=${session.timings.loadMs ?? 'n/a'} docState=${pageState?.readyState ?? 'n/a'} hasDebug=${pageState?.hasDebugVersion ?? 'n/a'} waState=${pageState?.waSocketState ?? 'none'} reqFails=${session.failedRequests.length} httpErrs=${session.httpErrorResponses.length} ${getRuntimeDiag()}`
+    );
     dumpStderrTail(session, `init_or_runtime_error`);
-    end(session, 'error', 'Could not run the WhatsApp Web session.', formatSessionError(err));
+    end(session, 'error', 'Could not run the WhatsApp Web session.', formatSessionError(err, likelyCause));
   };
 
   session.initialized = withLaunchSlot(() => {
     if (session.closed) return Promise.resolve();
+    session.timings.launchSlotWaitMs = Date.now() - session.launchStartedAt;
     return client.initialize();
   }).then(
     () => {
       if (session.closed) return;
       attachProcessDiagnostics(session, client);
-      log(userId, `post_init_diag elapsedMs=${Date.now() - launchStartedAt} ${getRuntimeDiag()}`);
+      log(userId, `post_init_diag elapsedMs=${Date.now() - session.launchStartedAt} ${getRuntimeDiag()}`);
       client.pupBrowser?.once('disconnected', () => {
         const expected = Boolean(session.teardownExpected);
         const cg = readCgroupMemory();
@@ -1071,6 +1678,96 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '32kb' }));
 
+function buildAdminDiagnosticsSnapshot() {
+  const cg = readCgroupMemory();
+  const capacity = assessCapacity(cg);
+  const chrome = readChromiumProcessSummary();
+  const persistedUsers = fs.existsSync(SESSION_DIR)
+    ? fs.readdirSync(SESSION_DIR).filter((name) => name.startsWith('session-')).length
+    : 0;
+  const activeMarkers = fs.existsSync(SESSION_DIR)
+    ? fs.readdirSync(SESSION_DIR).filter((name) => name.startsWith('active-')).length
+    : 0;
+
+  return {
+    timestamp: new Date().toISOString(),
+    versions: {
+      node: process.version,
+      wwebjs: readPackageVersion('whatsapp-web.js'),
+      puppeteer: readPackageVersion('puppeteer'),
+    },
+    timeouts: {
+      authTimeoutMs: AUTH_TIMEOUT_MS,
+      protocolTimeoutMs: PUPPETEER_PROTOCOL_TIMEOUT_MS,
+      sendMessageTimeoutMs: SEND_MESSAGE_TIMEOUT_MS,
+    },
+    capacity,
+    node: getNodeDiag(),
+    cgroup: cg,
+    chromium: chrome,
+    filesystems: {
+      devShm: readFsStats('/dev/shm'),
+      tmp: readFsStats('/tmp'),
+      sessionDir: readFsStats(SESSION_DIR),
+    },
+    storage: {
+      persistedProfileCount: persistedUsers,
+      activeMarkerCount: activeMarkers,
+    },
+    sessionsSummary: [...sessions.values()].map((s) => ({
+      accountTag: hashUserTag(s.userId),
+      status: s.restarting ? 'connecting' : s.status,
+      restarting: Boolean(s.restarting),
+      stable: Boolean(s.stable),
+      attempts: s.attempts,
+      waState: s.waState,
+      timings: s.timings,
+      failedRequestsCount: s.failedRequests?.length || 0,
+      httpErrorsCount: s.httpErrorResponses?.length || 0,
+      lastDiagSummary: s.lastDiagSummary || null,
+      lastCrashReason: s.lastCrashReason,
+    })),
+  };
+}
+
+app.get('/internal/admin/whatsapp/diagnostics', async (req, res) => {
+  if (req.get('x-admin-request') !== 'true') {
+    return res.status(403).json({ error: 'Administrator diagnostic header required.' });
+  }
+  const runNetworkProbe = req.query?.probeNetwork !== 'false';
+  const runBrowserProbe = req.query?.probeBrowser === 'true';
+
+  const snapshot = buildAdminDiagnosticsSnapshot();
+  const [networkDiagnostic, browserDiagnostic] = await Promise.all([
+    runNetworkProbe ? probeWhatsAppNetworkConnectivity() : Promise.resolve(null),
+    runBrowserProbe ? probeChromiumWhatsAppNavigation() : Promise.resolve(null),
+  ]);
+
+  res.json({
+    ...snapshot,
+    networkDiagnostic,
+    browserDiagnostic,
+  });
+});
+
+app.post('/internal/admin/whatsapp/diagnostics', async (req, res) => {
+  if (req.get('x-admin-request') !== 'true') {
+    return res.status(403).json({ error: 'Administrator diagnostic header required.' });
+  }
+  const runNetworkProbe = req.body?.runNetworkProbe !== false;
+  const runBrowserProbe = req.body?.runBrowserProbe === true;
+
+  const snapshot = buildAdminDiagnosticsSnapshot();
+  const networkDiagnostic = runNetworkProbe ? await probeWhatsAppNetworkConnectivity() : null;
+  const browserDiagnostic = runBrowserProbe ? await probeChromiumWhatsAppNavigation() : null;
+
+  res.json({
+    ...snapshot,
+    networkDiagnostic,
+    browserDiagnostic,
+  });
+});
+
 // The main app derives userId from a verified Firebase Auth UID before calling.
 // Enforce strict identity agreement across header, query, and body to prevent cross-user leaks.
 app.use('/internal/whatsapp', (req, res, next) => {
@@ -1107,19 +1804,16 @@ app.get('/internal/whatsapp/status', (req, res) => {
 
 app.get('/internal/whatsapp/diagnostics', (req, res) => {
   const session = sessions.get(req.userId);
+  const cg = readCgroupMemory();
   res.json({
     versions: {
       node: process.version,
       wwebjs: readPackageVersion('whatsapp-web.js'),
       puppeteer: readPackageVersion('puppeteer'),
     },
-    capacity: {
-      maxSessions: MAX_SESSIONS,
-      activeSessions: runningCount(),
-      maxConcurrentLaunches: MAX_CONCURRENT_LAUNCHES,
-    },
+    capacity: assessCapacity(cg),
     node: getNodeDiag(),
-    cgroup: readCgroupMemory(),
+    cgroup: cg,
     chromium: readChromiumProcessSummary(),
     filesystems: {
       devShm: readFsStats('/dev/shm'),
@@ -1135,6 +1829,10 @@ app.get('/internal/whatsapp/diagnostics', (req, res) => {
           maxReconnects: MAX_RECONNECTS,
           waState: session.waState,
           pageErrorCount: session.pageErrorCount,
+          timings: session.timings,
+          failedRequests: session.failedRequests,
+          httpErrorResponses: session.httpErrorResponses,
+          lastDiagSummary: session.lastDiagSummary,
           lastCrashReason: session.lastCrashReason,
           stderrTail: session.stderrTail,
         }
@@ -1590,15 +2288,16 @@ const server = app.listen(PORT, HOST, (err) => {
     `[config] service=inbox2whatsapp-worker sessionDir=${SESSION_DIR} maxSessions=${MAX_SESSIONS} maxReconnects=${MAX_RECONNECTS} stabilityWindowMs=${STABILITY_WINDOW_MS} authTimeoutMs=${AUTH_TIMEOUT_MS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} wwebjs=${readPackageVersion('whatsapp-web.js')} puppeteer=${readPackageVersion('puppeteer')} secretConfigured=true`
   );
   const startupCg = readCgroupMemory();
+  const startupCap = assessCapacity(startupCg);
   const startupChrome = readChromiumProcessSummary();
   const shmStats = readFsStats('/dev/shm');
   const tmpStats = readFsStats('/tmp');
   const sessionStats = readFsStats(SESSION_DIR);
   console.log(
-    `[diag_startup] node=${getNodeDiag().rssMb}Mb existingChromeProcs=${startupChrome?.count ?? 'unknown'} cg=${startupCg ? `${startupCg.version}:${startupCg.currentMb}/${startupCg.maxMb}Mb anon=${startupCg.anonMb ?? 'n/a'}Mb file=${startupCg.fileMb ?? 'n/a'}Mb oom=${startupCg.oom ?? 'n/a'} oomKill=${startupCg.oomKill ?? 'n/a'}` : 'n/a'} shm=${shmStats.freeMb ?? 'n/a'}/${shmStats.totalMb ?? 'n/a'}Mb(w=${shmStats.writable}) tmp=${tmpStats.freeMb ?? 'n/a'}/${tmpStats.totalMb ?? 'n/a'}Mb(w=${tmpStats.writable}) sessionDir=${sessionStats.freeMb ?? 'n/a'}/${sessionStats.totalMb ?? 'n/a'}Mb(w=${sessionStats.writable})`
+    `[diag_startup] node=${getNodeDiag().rssMb}Mb maxSessions=${MAX_SESSIONS} maxConcurrentLaunches=${MAX_CONCURRENT_LAUNCHES} recommendedMaxSessions=${startupCap.recommendedMaxSessions ?? 'n/a'} overcommitted=${startupCap.overcommitted} existingChromeProcs=${startupChrome?.count ?? 'unknown'} cg=${startupCg ? `${startupCg.version}:${startupCg.currentMb}/${startupCg.maxMb}Mb anon=${startupCg.anonMb ?? 'n/a'}Mb file=${startupCg.fileMb ?? 'n/a'}Mb oom=${startupCg.oom ?? 'n/a'} oomKill=${startupCg.oomKill ?? 'n/a'}` : 'n/a'} shm=${shmStats.freeMb ?? 'n/a'}/${shmStats.totalMb ?? 'n/a'}Mb(w=${shmStats.writable}) tmp=${tmpStats.freeMb ?? 'n/a'}/${tmpStats.totalMb ?? 'n/a'}Mb(w=${tmpStats.writable}) sessionDir=${sessionStats.freeMb ?? 'n/a'}/${sessionStats.totalMb ?? 'n/a'}Mb(w=${sessionStats.writable})`
   );
-  if (startupCg && typeof startupCg.maxMb === 'number' && startupCg.maxMb <= 1200 && MAX_SESSIONS > 2) {
-    console.warn(`[config] WARNING: MAX_SESSIONS=${MAX_SESSIONS} in a ${startupCg.maxMb} MB container risks OOM crashes. Lower MAX_SESSIONS (e.g. 1-2) or allocate 2-4 GB RAM.`);
+  if (startupCap.overcommitted) {
+    console.warn(`[config] WARNING: ${startupCap.recommendationReason}`);
   }
   if (process.env.RAILWAY_ENVIRONMENT && !SESSION_DIR.startsWith('/data')) {
     console.warn(`[config] WARNING: SESSION_DIR (${SESSION_DIR}) is not under /data. Attach a Railway Volume at /data and set SESSION_DIR=/data/sessions for persistence.`);
