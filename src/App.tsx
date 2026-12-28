@@ -82,7 +82,7 @@ import {
   syncGmailInbox,
   syncPushSubscriptionsApi,
 } from './lib/apiClient';
-import { validateRecipientPhone } from './utils/phone';
+import { normalizeRecipientPhone, validateRecipientPhone } from './utils/phone';
 import {
   disableBrowserPushNotifications,
   enableBrowserPushNotifications,
@@ -134,6 +134,7 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboar
 export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [user, setUser] = useState<User | null>(null);
+  const [userEmailVerified, setUserEmailVerified] = useState(false);
   const [gmailToken, setGmailToken] = useState<string | null>(null);
   const [connectingGmail, setConnectingGmail] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -181,6 +182,8 @@ export default function App() {
   const bannerTimersRef = useRef<Map<string, number>>(new Map());
   const alertsRef = useRef<InAppAlertRecord[]>([]);
   const pushSubsRef = useRef<StoredPushSubscription[]>([]);
+  const hydrateInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
+  const hydratedUidRef = useRef<string | null>(null);
 
   useEffect(() => {
     alertsRef.current = alerts;
@@ -402,37 +405,54 @@ export default function App() {
       );
   }, []);
 
-  const hydrateUserData = useCallback(async (signedInUser: User) => {
-    const idToken = await signedInUser.getIdToken();
-    await upsertUserProfile(signedInUser);
-    const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa] =
-      await Promise.all([
-        loadUserSettings(signedInUser.uid),
-        loadGmailConnection(signedInUser.uid),
-        loadEmails(signedInUser.uid, 150),
-        loadNotifications(signedInUser.uid, 150),
-        loadInAppAlerts(signedInUser.uid, 150).catch(() => []),
-        loadPushSubscriptions(signedInUser.uid).catch(() => []),
-        fetchWhatsAppStatus(idToken).catch(() => null),
-      ]);
-    setSettings(loadedSettings);
-    setGmailMeta(loadedGmail);
-    setEmails(loadedEmails);
-    setNotifications(loadedNotifs);
-    setAlerts(loadedAlerts);
-    setPushSubs(loadedSubs);
-    if (liveWa) setWhatsAppState(liveWa);
-
-    setPushCaps(detectBrowserPushCapabilities());
-    const activeBrowserSub = await getActiveBrowserPushSubscription();
-    setPushSubscribed(Boolean(activeBrowserSub));
-
-    if (loadedSubs.length > 0) {
-      void syncPushSubscriptionsApi(idToken, loadedSubs).catch(() => {});
+  const hydrateUserData = useCallback((signedInUser: User): Promise<void> => {
+    const existing = hydrateInFlightRef.current;
+    if (existing && existing.uid === signedInUser.uid) {
+      return existing.promise;
     }
+
+    const promise = (async () => {
+      const idToken = await signedInUser.getIdToken();
+      await upsertUserProfile(signedInUser);
+      const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa] =
+        await Promise.all([
+          loadUserSettings(signedInUser.uid),
+          loadGmailConnection(signedInUser.uid),
+          loadEmails(signedInUser.uid, 150),
+          loadNotifications(signedInUser.uid, 150),
+          loadInAppAlerts(signedInUser.uid, 150).catch(() => []),
+          loadPushSubscriptions(signedInUser.uid).catch(() => []),
+          fetchWhatsAppStatus(idToken).catch(() => null),
+        ]);
+      setSettings(loadedSettings);
+      setGmailMeta(loadedGmail);
+      setEmails(loadedEmails);
+      setNotifications(loadedNotifs);
+      setAlerts(loadedAlerts);
+      setPushSubs(loadedSubs);
+      if (liveWa) setWhatsAppState(liveWa);
+
+      setPushCaps(detectBrowserPushCapabilities());
+      const activeBrowserSub = await getActiveBrowserPushSubscription();
+      setPushSubscribed(Boolean(activeBrowserSub));
+
+      if (loadedSubs.length > 0) {
+        void syncPushSubscriptionsApi(idToken, loadedSubs).catch(() => {});
+      }
+      hydratedUidRef.current = signedInUser.uid;
+    })().finally(() => {
+      if (hydrateInFlightRef.current?.promise === promise) {
+        hydrateInFlightRef.current = null;
+      }
+    });
+
+    hydrateInFlightRef.current = { uid: signedInUser.uid, promise };
+    return promise;
   }, []);
 
   const clearWorkspaceState = useCallback(() => {
+    hydrateInFlightRef.current = null;
+    hydratedUidRef.current = null;
     setEmails([]);
     setNotifications([]);
     setAlerts([]);
@@ -452,6 +472,7 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = initAuth((authUser) => {
       setUser(authUser);
+      setUserEmailVerified(Boolean(authUser?.emailVerified));
       setIsCheckingAuth(false);
       if (!authUser) {
         clearWorkspaceState();
@@ -464,7 +485,9 @@ export default function App() {
       setAuthNotice(null);
       setAuthInfoNotice(null);
       setGmailToken(getGmailAccessToken());
-      void hydrateUserData(authUser).catch(() => {});
+      if (hydratedUidRef.current !== authUser.uid) {
+        void hydrateUserData(authUser).catch(() => {});
+      }
     });
     return unsubscribe;
   }, [clearWorkspaceState, hydrateUserData]);
@@ -476,6 +499,7 @@ export default function App() {
     try {
       const { user: signedInUser, gmailAccessToken, gmailEmail } = await googleSignIn();
       setUser(signedInUser);
+      setUserEmailVerified(Boolean(signedInUser.emailVerified));
       setGmailToken(gmailAccessToken);
       if (signedInUser.emailVerified) {
         await hydrateUserData(signedInUser);
@@ -509,6 +533,7 @@ export default function App() {
       try {
         const signedInUser = await loginWithEmailPassword(email, password);
         setUser(signedInUser);
+        setUserEmailVerified(Boolean(signedInUser.emailVerified));
         if (signedInUser.emailVerified) {
           await hydrateUserData(signedInUser);
           showToast('success', 'Signed in to your workspace.');
@@ -529,6 +554,7 @@ export default function App() {
     try {
       const createdUser = await registerWithEmailPassword(name, email, password);
       setUser(createdUser);
+      setUserEmailVerified(Boolean(createdUser.emailVerified));
       setAuthInfoNotice('Verification email sent! Check your inbox and spam folder.');
     } catch (err) {
       setAuthNotice(formatFirebaseAuthError(err));
@@ -567,7 +593,8 @@ export default function App() {
     try {
       const { user: refreshed, emailVerified } = await reloadCurrentUser();
       if (refreshed && emailVerified) {
-        setUser({ ...refreshed } as User);
+        setUser(refreshed);
+        setUserEmailVerified(true);
         await hydrateUserData(refreshed);
         showToast('success', 'Email verified! Welcome to inBox2Whatsapp.');
       } else {
@@ -611,6 +638,7 @@ export default function App() {
   const handleLogout = useCallback(async () => {
     await logoutUser();
     setUser(null);
+    setUserEmailVerified(false);
     setAuthNotice(null);
     setAuthInfoNotice(null);
     clearWorkspaceState();
@@ -697,8 +725,13 @@ export default function App() {
 
       await saveNotificationRecord(baseRecord);
 
+      const normalizedTarget = normalizeRecipientPhone(activeSettings.notificationPreferences.recipientPhone);
+      const ownAccountDigits = normalizeRecipientPhone(whatsappState?.accountPhone);
+      const effectiveRecipient =
+        normalizedTarget && ownAccountDigits && normalizedTarget === ownAccountDigits ? '' : normalizedTarget;
+
       const sendResult = await sendWhatsAppMessageApi(token, {
-        recipientPhone: activeSettings.notificationPreferences.recipientPhone,
+        recipientPhone: effectiveRecipient,
         message: messageContent,
       });
 
@@ -1274,8 +1307,15 @@ export default function App() {
         );
         return;
       }
+      const normalizedRetryTarget = normalizeRecipientPhone(notif.whatsappRecipient);
+      const ownRetryDigits = normalizeRecipientPhone(live?.accountPhone || whatsappState?.accountPhone);
+      const effectiveRetryRecipient =
+        normalizedRetryTarget && ownRetryDigits && normalizedRetryTarget === ownRetryDigits
+          ? ''
+          : normalizedRetryTarget;
+
       const result = await sendWhatsAppMessageApi(idToken, {
-        recipientPhone: notif.whatsappRecipient,
+        recipientPhone: effectiveRetryRecipient,
         message: notif.messageContent,
       });
       const updated: NotificationRecord = {
@@ -1414,10 +1454,16 @@ export default function App() {
       );
       return;
     }
+    const ownAccountDigits = normalizeRecipientPhone(live.accountPhone);
+    const effectiveTestRecipient =
+      phoneCheck.normalized && ownAccountDigits && phoneCheck.normalized === ownAccountDigits
+        ? ''
+        : phoneCheck.normalized;
+
     setTestingWhatsApp(true);
     setLastTestResult(null);
     try {
-      const result = await sendTestWhatsAppApi(idToken, phoneCheck.normalized);
+      const result = await sendTestWhatsAppApi(idToken, effectiveTestRecipient);
       setLastTestResult(result);
       if (result.confirmed) {
         const activePrefs = (settings || DEFAULT_USER_SETTINGS(user.uid)).notificationPreferences;
@@ -1765,7 +1811,7 @@ export default function App() {
     );
   }
 
-  if (!user || !user.emailVerified) {
+  if (!user || (!user.emailVerified && !userEmailVerified)) {
     return (
       <ErrorBoundary>
         <SignedOutView
@@ -1776,7 +1822,7 @@ export default function App() {
           isSigningIn={isSigningIn}
           notice={authNotice}
           infoNotice={authInfoNotice}
-          unverifiedEmail={user && !user.emailVerified ? user.email || 'your account' : null}
+          unverifiedEmail={user && !user.emailVerified && !userEmailVerified ? user.email || 'your account' : null}
           onResendVerification={handleResendVerification}
           onCheckVerification={handleCheckVerification}
           onLogoutUnverified={handleLogout}

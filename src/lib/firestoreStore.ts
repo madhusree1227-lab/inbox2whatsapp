@@ -31,148 +31,214 @@ function safeUserId(uid: string): string {
   return sanitizeFirestoreId(uid);
 }
 
+const docWriteLocks = new Map<string, Promise<void>>();
+
+function withDocWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = docWriteLocks.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  docWriteLocks.set(key, tail);
+  void tail.then(() => {
+    if (docWriteLocks.get(key) === tail) {
+      docWriteLocks.delete(key);
+    }
+  });
+  return next;
+}
+
+function isCreateRaceError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    code === 'already-exists' ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('already exists')
+  );
+}
+
 export async function upsertUserProfile(user: User): Promise<void> {
   const uid = safeUserId(user.uid);
   const path = `users/${uid}`;
-  const ref = doc(db, 'users', uid);
-  let op: OperationType = OperationType.GET;
-  try {
-    const existing = await getDoc(ref);
+  return withDocWriteLock(path, async () => {
+    const ref = doc(db, 'users', uid);
+    let op: OperationType = OperationType.GET;
     const name = truncateText(user.displayName || user.email?.split('@')[0] || 'User', 120);
     const email = truncateText(user.email || 'unknown@invalid', 254);
     const photoUrl = truncateText(user.photoURL || '', 1000);
-
-    if (!existing.exists()) {
-      op = OperationType.CREATE;
-      await setDoc(ref, {
-        userId: uid,
-        name,
-        email,
-        photoUrl,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      op = OperationType.UPDATE;
-      await updateDoc(ref, {
-        name,
-        email,
-        photoUrl,
-        updatedAt: serverTimestamp(),
-      });
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        op = OperationType.CREATE;
+        try {
+          await setDoc(ref, {
+            userId: uid,
+            name,
+            email,
+            photoUrl,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (createErr) {
+          if (isCreateRaceError(createErr)) {
+            const recheck = await getDoc(ref).catch(() => null);
+            if (recheck?.exists()) {
+              op = OperationType.UPDATE;
+              await updateDoc(ref, {
+                name,
+                email,
+                photoUrl,
+                updatedAt: serverTimestamp(),
+              });
+              return;
+            }
+          }
+          throw createErr;
+        }
+      } else {
+        op = OperationType.UPDATE;
+        await updateDoc(ref, {
+          name,
+          email,
+          photoUrl,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, op, path);
     }
-  } catch (err) {
-    handleFirestoreError(err, op, path);
-  }
+  });
 }
 
 export async function loadUserSettings(userId: string): Promise<UserSettings> {
   const uid = safeUserId(userId);
   const path = `user_settings/${uid}`;
-  const ref = doc(db, 'user_settings', uid);
-  try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
+  return withDocWriteLock(path, async () => {
+    const ref = doc(db, 'user_settings', uid);
+    let op: OperationType = OperationType.GET;
+    try {
+      let snap = await getDoc(ref);
+      if (!snap.exists()) {
+        const defaults = DEFAULT_USER_SETTINGS(uid);
+        op = OperationType.CREATE;
+        try {
+          await setDoc(ref, {
+            ...defaults,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return defaults;
+        } catch (createErr) {
+          if (isCreateRaceError(createErr)) {
+            const recheck = await getDoc(ref).catch(() => null);
+            if (recheck?.exists()) {
+              snap = recheck;
+            } else {
+              throw createErr;
+            }
+          } else {
+            throw createErr;
+          }
+        }
+      }
+      const data = snap.data() as Partial<UserSettings>;
       const defaults = DEFAULT_USER_SETTINGS(uid);
-      await setDoc(ref, {
-        ...defaults,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return defaults;
+      return {
+        userId: uid,
+        notificationPreferences: {
+          ...defaults.notificationPreferences,
+          ...(data.notificationPreferences || {}),
+        },
+        syncPreferences: {
+          ...defaults.syncPreferences,
+          ...(data.syncPreferences || {}),
+        },
+        aiPreferences: {
+          ...defaults.aiPreferences,
+          ...(data.aiPreferences || {}),
+        },
+        privacyPreferences: {
+          ...defaults.privacyPreferences,
+          ...(data.privacyPreferences || {}),
+        },
+        correctionHints: Array.isArray(data.correctionHints) ? data.correctionHints.slice(0, 30) : [],
+      };
+    } catch (err) {
+      handleFirestoreError(err, op, path);
     }
-    const data = snap.data() as Partial<UserSettings>;
-    const defaults = DEFAULT_USER_SETTINGS(uid);
-    return {
-      userId: uid,
-      notificationPreferences: {
-        ...defaults.notificationPreferences,
-        ...(data.notificationPreferences || {}),
-      },
-      syncPreferences: {
-        ...defaults.syncPreferences,
-        ...(data.syncPreferences || {}),
-      },
-      aiPreferences: {
-        ...defaults.aiPreferences,
-        ...(data.aiPreferences || {}),
-      },
-      privacyPreferences: {
-        ...defaults.privacyPreferences,
-        ...(data.privacyPreferences || {}),
-      },
-      correctionHints: Array.isArray(data.correctionHints) ? data.correctionHints.slice(0, 30) : [],
-    };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
+  });
 }
 
 export async function saveUserSettings(settings: UserSettings): Promise<void> {
   const uid = safeUserId(settings.userId);
   const path = `user_settings/${uid}`;
-  const ref = doc(db, 'user_settings', uid);
-  let op: OperationType = OperationType.GET;
-  try {
-    const snap = await getDoc(ref);
-    const payload = {
-      notificationPreferences: {
-        criticalAlerts: Boolean(settings.notificationPreferences.criticalAlerts),
-        importantAlerts: Boolean(settings.notificationPreferences.importantAlerts),
-        normalAlerts: Boolean(settings.notificationPreferences.normalAlerts),
-        promotionsAlerts: Boolean(settings.notificationPreferences.promotionsAlerts),
-        autoSend: Boolean(settings.notificationPreferences.autoSend),
-        quietHoursEnabled: Boolean(settings.notificationPreferences.quietHoursEnabled),
-        quietHoursStart: truncateText(settings.notificationPreferences.quietHoursStart || '22:00', 10),
-        quietHoursEnd: truncateText(settings.notificationPreferences.quietHoursEnd || '07:00', 10),
-        recipientPhone: truncateText(settings.notificationPreferences.recipientPhone || '', 32),
-        pushEnabled: Boolean(settings.notificationPreferences.pushEnabled),
-        soundEnabled: settings.notificationPreferences.soundEnabled !== false,
-        soundPreset: ['chime', 'bell', 'pulse', 'soft'].includes(settings.notificationPreferences.soundPreset)
-          ? settings.notificationPreferences.soundPreset
-          : 'chime',
-        criticalSoundPreset: ['urgent', 'double_chime', 'bell', 'alarm'].includes(
-          settings.notificationPreferences.criticalSoundPreset
-        )
-          ? settings.notificationPreferences.criticalSoundPreset
-          : 'urgent',
-      },
-      syncPreferences: {
-        autoSyncEnabled: Boolean(settings.syncPreferences.autoSyncEnabled),
-        intervalMinutes: Math.max(1, Math.min(60, Number(settings.syncPreferences.intervalMinutes) || 5)),
-        maxEmailsPerSync: Math.max(5, Math.min(50, Number(settings.syncPreferences.maxEmailsPerSync) || 20)),
-      },
-      aiPreferences: {
-        enabled: Boolean(settings.aiPreferences.enabled),
-        importanceThreshold: Math.max(0, Math.min(100, Number(settings.aiPreferences.importanceThreshold) || 60)),
-        spamDetectionEnabled: Boolean(settings.aiPreferences.spamDetectionEnabled),
-        summaryLength: settings.aiPreferences.summaryLength || 'short',
-      },
-      privacyPreferences: {
-        storeFullBody: Boolean(settings.privacyPreferences.storeFullBody),
-        redactSensitivePreview: Boolean(settings.privacyPreferences.redactSensitivePreview),
-      },
-      correctionHints: (settings.correctionHints || [])
-        .map((h) => truncateText(h, 240))
-        .filter(Boolean)
-        .slice(0, 30),
-      updatedAt: serverTimestamp(),
-    };
+  return withDocWriteLock(path, async () => {
+    const ref = doc(db, 'user_settings', uid);
+    let op: OperationType = OperationType.GET;
+    try {
+      const snap = await getDoc(ref);
+      const payload = {
+        notificationPreferences: {
+          criticalAlerts: Boolean(settings.notificationPreferences.criticalAlerts),
+          importantAlerts: Boolean(settings.notificationPreferences.importantAlerts),
+          normalAlerts: Boolean(settings.notificationPreferences.normalAlerts),
+          promotionsAlerts: Boolean(settings.notificationPreferences.promotionsAlerts),
+          autoSend: Boolean(settings.notificationPreferences.autoSend),
+          quietHoursEnabled: Boolean(settings.notificationPreferences.quietHoursEnabled),
+          quietHoursStart: truncateText(settings.notificationPreferences.quietHoursStart || '22:00', 10),
+          quietHoursEnd: truncateText(settings.notificationPreferences.quietHoursEnd || '07:00', 10),
+          recipientPhone: truncateText(settings.notificationPreferences.recipientPhone || '', 32),
+          pushEnabled: Boolean(settings.notificationPreferences.pushEnabled),
+          soundEnabled: settings.notificationPreferences.soundEnabled !== false,
+          soundPreset: ['chime', 'bell', 'pulse', 'soft'].includes(settings.notificationPreferences.soundPreset)
+            ? settings.notificationPreferences.soundPreset
+            : 'chime',
+          criticalSoundPreset: ['urgent', 'double_chime', 'bell', 'alarm'].includes(
+            settings.notificationPreferences.criticalSoundPreset
+          )
+            ? settings.notificationPreferences.criticalSoundPreset
+            : 'urgent',
+        },
+        syncPreferences: {
+          autoSyncEnabled: Boolean(settings.syncPreferences.autoSyncEnabled),
+          intervalMinutes: Math.max(1, Math.min(60, Number(settings.syncPreferences.intervalMinutes) || 5)),
+          maxEmailsPerSync: Math.max(5, Math.min(50, Number(settings.syncPreferences.maxEmailsPerSync) || 20)),
+        },
+        aiPreferences: {
+          enabled: Boolean(settings.aiPreferences.enabled),
+          importanceThreshold: Math.max(0, Math.min(100, Number(settings.aiPreferences.importanceThreshold) || 60)),
+          spamDetectionEnabled: Boolean(settings.aiPreferences.spamDetectionEnabled),
+          summaryLength: settings.aiPreferences.summaryLength || 'short',
+        },
+        privacyPreferences: {
+          storeFullBody: Boolean(settings.privacyPreferences.storeFullBody),
+          redactSensitivePreview: Boolean(settings.privacyPreferences.redactSensitivePreview),
+        },
+        correctionHints: (settings.correctionHints || [])
+          .map((h) => truncateText(h, 240))
+          .filter(Boolean)
+          .slice(0, 30),
+        updatedAt: serverTimestamp(),
+      };
 
-    if (!snap.exists()) {
-      op = OperationType.CREATE;
-      await setDoc(ref, {
-        userId: uid,
-        ...payload,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      op = OperationType.UPDATE;
-      await updateDoc(ref, payload);
+      if (!snap.exists()) {
+        op = OperationType.CREATE;
+        await setDoc(ref, {
+          userId: uid,
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        op = OperationType.UPDATE;
+        await updateDoc(ref, payload);
+      }
+    } catch (err) {
+      handleFirestoreError(err, op, path);
     }
-  } catch (err) {
-    handleFirestoreError(err, op, path);
-  }
+  });
 }
 
 export async function loadGmailConnection(userId: string): Promise<GmailConnectionMeta | null> {
@@ -198,28 +264,30 @@ export async function loadGmailConnection(userId: string): Promise<GmailConnecti
 export async function saveGmailConnection(meta: GmailConnectionMeta): Promise<void> {
   const uid = safeUserId(meta.userId);
   const path = `gmail_connections/${uid}`;
-  const ref = doc(db, 'gmail_connections', uid);
-  let op: OperationType = OperationType.GET;
-  try {
-    const snap = await getDoc(ref);
-    const payload = {
-      gmailAddress: truncateText(meta.gmailAddress, 254),
-      connectionStatus: meta.connectionStatus,
-      lastSyncTime: truncateText(meta.lastSyncTime, 64),
-      historyId: truncateText(meta.historyId, 128),
-      lastError: truncateText(meta.lastError, 500),
-      updatedAt: serverTimestamp(),
-    };
-    if (!snap.exists()) {
-      op = OperationType.CREATE;
-      await setDoc(ref, { userId: uid, ...payload });
-    } else {
-      op = OperationType.UPDATE;
-      await updateDoc(ref, payload);
+  return withDocWriteLock(path, async () => {
+    const ref = doc(db, 'gmail_connections', uid);
+    let op: OperationType = OperationType.GET;
+    try {
+      const snap = await getDoc(ref);
+      const payload = {
+        gmailAddress: truncateText(meta.gmailAddress, 254),
+        connectionStatus: meta.connectionStatus,
+        lastSyncTime: truncateText(meta.lastSyncTime, 64),
+        historyId: truncateText(meta.historyId, 128),
+        lastError: truncateText(meta.lastError, 500),
+        updatedAt: serverTimestamp(),
+      };
+      if (!snap.exists()) {
+        op = OperationType.CREATE;
+        await setDoc(ref, { userId: uid, ...payload });
+      } else {
+        op = OperationType.UPDATE;
+        await updateDoc(ref, payload);
+      }
+    } catch (err) {
+      handleFirestoreError(err, op, path);
     }
-  } catch (err) {
-    handleFirestoreError(err, op, path);
-  }
+  });
 }
 
 export async function loadWhatsAppSessionMeta(userId: string): Promise<WhatsAppSessionMeta | null> {
@@ -246,29 +314,31 @@ export async function loadWhatsAppSessionMeta(userId: string): Promise<WhatsAppS
 export async function saveWhatsAppSessionMeta(meta: WhatsAppSessionMeta): Promise<void> {
   const uid = safeUserId(meta.userId);
   const path = `whatsapp_sessions/${uid}`;
-  const ref = doc(db, 'whatsapp_sessions', uid);
-  let op: OperationType = OperationType.GET;
-  try {
-    const snap = await getDoc(ref);
-    const payload = {
-      connectionStatus: meta.connectionStatus,
-      accountName: truncateText(meta.accountName, 160),
-      accountPhone: truncateText(meta.accountPhone, 64),
-      connectedAt: truncateText(meta.connectedAt, 64),
-      lastActiveAt: truncateText(meta.lastActiveAt, 64),
-      lastError: truncateText(meta.lastError, 500),
-      updatedAt: serverTimestamp(),
-    };
-    if (!snap.exists()) {
-      op = OperationType.CREATE;
-      await setDoc(ref, { userId: uid, ...payload });
-    } else {
-      op = OperationType.UPDATE;
-      await updateDoc(ref, payload);
+  return withDocWriteLock(path, async () => {
+    const ref = doc(db, 'whatsapp_sessions', uid);
+    let op: OperationType = OperationType.GET;
+    try {
+      const snap = await getDoc(ref);
+      const payload = {
+        connectionStatus: meta.connectionStatus,
+        accountName: truncateText(meta.accountName, 160),
+        accountPhone: truncateText(meta.accountPhone, 64),
+        connectedAt: truncateText(meta.connectedAt, 64),
+        lastActiveAt: truncateText(meta.lastActiveAt, 64),
+        lastError: truncateText(meta.lastError, 500),
+        updatedAt: serverTimestamp(),
+      };
+      if (!snap.exists()) {
+        op = OperationType.CREATE;
+        await setDoc(ref, { userId: uid, ...payload });
+      } else {
+        op = OperationType.UPDATE;
+        await updateDoc(ref, payload);
+      }
+    } catch (err) {
+      handleFirestoreError(err, op, path);
     }
-  } catch (err) {
-    handleFirestoreError(err, op, path);
-  }
+  });
 }
 
 export async function loadEmails(userId: string, maxRows = 150): Promise<EmailRecord[]> {

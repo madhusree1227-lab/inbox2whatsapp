@@ -716,6 +716,7 @@ function start(userId, attempts = 0) {
     connectedAt: null,
     lastActiveAt: new Date().toISOString(),
     waState: null,
+    resolvedNumberCache: new Map(),
     sendInFlight: false,
     sendInFlightStartedAt: null,
     consecutiveSendTimeouts: 0,
@@ -1270,8 +1271,9 @@ app.post('/internal/whatsapp/disconnect', async (req, res) => {
 });
 
 // Timeout hierarchy (must remain coordinated with server/whatsappProxy.ts and src/lib/apiClient.ts):
-// Worker lookup (15s) + send (45s) = 60s <= Proxy (82s) < Client (90s) < Puppeteer protocolTimeout (120s).
-const NUMBER_LOOKUP_TIMEOUT_MS = 15000;
+// Worker lookup (10s) + send (45s) = 55s <= Proxy (82s) < Client (90s) < Puppeteer protocolTimeout (120s).
+const LOCAL_LOOKUP_TIMEOUT_MS = 3000;
+const NUMBER_LOOKUP_TIMEOUT_MS = 10000;
 const SEND_MESSAGE_TIMEOUT_MS = 45000;
 const MAX_CONSECUTIVE_SEND_TIMEOUTS = 2;
 
@@ -1372,18 +1374,81 @@ app.post('/internal/whatsapp/send', async (req, res) => {
     log(req.userId, `recipient_resolve_started target=${targetType}`);
     let chatId;
     try {
-      // No recipient means "send to myself" (avoids getNumberId CDP lookup).
-      if (phone) {
-        const rawLookupPromise = session.client.getNumberId(phone);
-        rawLookupPromise.catch(() => {});
-        const numberId = await withTimeout(
-          rawLookupPromise,
-          NUMBER_LOOKUP_TIMEOUT_MS,
-          'Recipient number lookup'
-        );
-        chatId = numberId?._serialized;
+      const ownPhone = String(session.client.info?.wid?.user || '').replace(/\D/g, '');
+      const ownWid = session.client.info?.wid?._serialized || null;
+
+      if (!phone || (ownPhone && phone === ownPhone)) {
+        // Self-chat or own number entered as recipient: skip USync lookup completely.
+        chatId = ownWid || (phone ? `${phone}@c.us` : null);
+      } else if (session.resolvedNumberCache?.has(phone)) {
+        chatId = session.resolvedNumberCache.get(phone);
       } else {
-        chatId = session.client.info?.wid?._serialized;
+        // 1. Check local WhatsApp Web stores first (instant, no USync IQ round-trip).
+        if (session.client.pupPage) {
+          try {
+            const localWid = await withTimeout(
+              session.client.pupPage.evaluate((digits) => {
+                try {
+                  const widFactory = window.require('WAWebWidFactory');
+                  const collections = window.require('WAWebCollections');
+                  const wid = widFactory.createWid(`${digits}@c.us`);
+                  const existingChat = collections?.Chat?.get?.(wid);
+                  if (existingChat?.id?._serialized) return existingChat.id._serialized;
+                  const existingContact = collections?.Contact?.get?.(wid);
+                  if (existingContact?.isWAContact && existingContact?.id?._serialized) {
+                    return existingContact.id._serialized;
+                  }
+                } catch {
+                  // Ignore store lookup differences across WhatsApp Web builds
+                }
+                return null;
+              }, phone),
+              LOCAL_LOOKUP_TIMEOUT_MS,
+              'Local WhatsApp store lookup'
+            );
+            if (localWid) {
+              chatId = localWid;
+              session.resolvedNumberCache?.set(phone, chatId);
+            }
+          } catch {
+            // Fall through to network lookup
+          }
+        }
+
+        // 2. Fallback to WhatsApp Web USync existence check, with direct @c.us fallback if USync hangs.
+        if (!chatId) {
+          try {
+            const rawLookupPromise = session.client.getNumberId(phone);
+            rawLookupPromise.catch(() => {});
+            const numberId = await withTimeout(
+              rawLookupPromise,
+              NUMBER_LOOKUP_TIMEOUT_MS,
+              'Recipient number lookup'
+            );
+            chatId = numberId?._serialized || null;
+            if (chatId) {
+              session.resolvedNumberCache?.set(phone, chatId);
+            }
+          } catch (lookupErr) {
+            if (isBrowserDisconnectedError(lookupErr)) {
+              throw lookupErr;
+            }
+            const isLookupTimeout = lookupErr?.code === 'ETIMEDOUT';
+            const bAlive = session.client.pupBrowser?.isConnected?.() !== false;
+            const pAlive = session.client.pupPage?.isClosed?.() !== true;
+            if (isLookupTimeout && bAlive && pAlive) {
+              // WAWebQueryExistsJob.queryWidExists often hangs after reconnects or USync throttling;
+              // proceed with canonical <digits>@c.us so WWebJS.getChat/findOrCreateLatestChat can deliver.
+              chatId = `${phone}@c.us`;
+              log(
+                req.userId,
+                `recipient_resolve_fallback_direct target=${targetType} elapsedMs=${Date.now() - resolveStartedAt}`
+              );
+            } else {
+              throw lookupErr;
+            }
+          }
+        }
       }
       log(
         req.userId,
