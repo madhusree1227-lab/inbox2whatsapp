@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Plus, Trash2, GitBranch, Building2, Star, ShieldOff, Save } from 'lucide-react';
 import type { AlertRulesPreferences } from '../../types/app';
 import type {
@@ -27,7 +27,8 @@ interface CompanyRoutingTabProps {
     rule: Omit<CompanyRoutingRule, 'ruleId' | 'companyId'> & { ruleId?: string }
   ) => Promise<void>;
   onDeleteRule: (ruleId: string) => Promise<void>;
-  onSaveAlertRules: (rules: AlertRulesPreferences) => Promise<void>;
+  onSaveAlertRules?: (rules: AlertRulesPreferences) => Promise<void>;
+  showAlertRules?: boolean;
 }
 
 function splitCsv(raw: string): string[] {
@@ -48,6 +49,7 @@ export function CompanyRoutingTab({
   onSaveRule,
   onDeleteRule,
   onSaveAlertRules,
+  showAlertRules = true,
 }: CompanyRoutingTabProps) {
   // Department form
   const [deptName, setDeptName] = useState('');
@@ -72,6 +74,16 @@ export function CompanyRoutingTab({
   const [muteKwInput, setMuteKwInput] = useState('');
   const [alertRulesDraft, setAlertRulesDraft] = useState<AlertRulesPreferences>(company.alertRules);
   const [savingAlertRules, setSavingAlertRules] = useState(false);
+
+  useEffect(() => {
+    setAlertRulesDraft(company.alertRules);
+  }, [company.alertRules]);
+
+  useEffect(() => {
+    if (!ruleDeptId || !departments.some((d) => d.deptId === ruleDeptId)) {
+      setRuleDeptId(departments[0]?.deptId || '');
+    }
+  }, [departments, ruleDeptId]);
 
   const deptMap = new Map(departments.map((d) => [d.deptId, d.name]));
 
@@ -144,6 +156,7 @@ export function CompanyRoutingTab({
   };
 
   const handleSaveAlertRulesClick = async () => {
+    if (!onSaveAlertRules) return;
     setSavingAlertRules(true);
     try {
       await onSaveAlertRules(alertRulesDraft);
@@ -432,13 +445,14 @@ export function CompanyRoutingTab({
         )}
       </section>
 
-      {/* Company-wide VIP Senders, Muted Domains & Keyword Alert Rules */}
+      {/* Company-wide VIP Senders, Muted Domains & Keyword Alert Rules (omitted when embedded inside Settings) */}
+      {showAlertRules && onSaveAlertRules && (
       <section className="bg-white border border-[#E4E1EE] rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Star className="w-4 h-4 text-[#6D28D9]" />
             <div>
-              <h3 className="text-sm font-semibold text-[#0F172A]">Company VIP, Muted Domains & Keywords</h3>
+              <h3 className="text-sm font-semibold text-[#0F172A]">VIP, Muted Domains &amp; Keywords</h3>
               <p className="text-xs text-[#64748B]">
                 Reuses your Inbox2WhatsApp alert rule engine before department routing runs.
               </p>
@@ -508,6 +522,7 @@ export function CompanyRoutingTab({
           />
         </div>
       </section>
+      )}
     </div>
   );
 }

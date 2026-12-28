@@ -47,7 +47,7 @@ export async function sendCompanyEmailAlert(
     '',
     input.preview ? `Summary: ${input.preview}` : '',
     '',
-    'Action required: Open inBox2Whatsapp Company Edition and click Acknowledge to confirm receipt.',
+    'Action required: Open inBox2Whatsapp Mail Alerts and click Acknowledge to confirm receipt.',
     appLink ? `Dashboard: ${appLink}` : '',
   ]
     .filter(Boolean)

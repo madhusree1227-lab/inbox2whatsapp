@@ -9,6 +9,10 @@ import {
   Inbox,
   Bell,
   Settings,
+  Users,
+  Building2,
+  CheckCircle2,
+  Clock,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -29,7 +33,30 @@ import type {
   WhatsAppLiveState,
 } from '../types/app';
 
+import type {
+  BackendCompanyGmailStatus,
+  CompanyDashboardKPIs,
+  CompanyEmailFilterState,
+  CompanyMailAlert,
+  CompanyWorkspace,
+} from '../types/company';
 import { validateRecipientPhone } from '../utils/phone';
+
+export interface DashboardCompanyContext {
+  company: CompanyWorkspace;
+  kpis: CompanyDashboardKPIs;
+  alerts: CompanyMailAlert[];
+  isCompanyAdmin: boolean;
+  gmailBackendStatus: BackendCompanyGmailStatus | null;
+  connectingGmail: boolean;
+  syncingGmail: boolean;
+  currentUserId: string;
+  memberCount: number;
+  onConnectSharedGmail: () => void;
+  onSyncSharedGmail: () => void;
+  onOpenAlert: (alert: CompanyMailAlert) => void;
+  onOpenMailAlerts: (filter?: Partial<CompanyEmailFilterState>) => void;
+}
 
 interface DashboardViewProps {
   emails: EmailRecord[];
@@ -47,6 +74,8 @@ interface DashboardViewProps {
   onTestWhatsApp: () => void;
   onNavigate: (view: AppView) => void;
   onSelectEmail: (email: EmailRecord) => void;
+  companyContext?: DashboardCompanyContext | null;
+  pendingInviteCount?: number;
 }
 
 const CHART_COLORS: Record<string, string> = {
@@ -56,6 +85,15 @@ const CHART_COLORS: Record<string, string> = {
   PROMOTIONS: '#0EA5E9',
   SPAM: '#D97706',
 };
+
+const DEPT_COLORS = ['#6D28D9', '#0EA5E9', '#15803D', '#D97706', '#DC2626', '#475569'];
+
+function priorityBadgeTone(priority: CompanyMailAlert['priority']): string {
+  if (priority === 'CRITICAL') return 'bg-[#FEF2F2] text-[#DC2626]';
+  if (priority === 'IMPORTANT') return 'bg-[#EDE9FE] text-[#5B21B6]';
+  if (priority === 'SPAM') return 'bg-[#FEF3C7] text-[#B45309]';
+  return 'bg-[#F1F5F9] text-[#475569]';
+}
 
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return 'Never';
@@ -85,7 +123,28 @@ export function DashboardView({
   onTestWhatsApp,
   onNavigate,
   onSelectEmail,
+  companyContext = null,
+  pendingInviteCount = 0,
 }: DashboardViewProps) {
+  const companyActive = Boolean(companyContext?.company);
+  const sharedTokenActive = Boolean(companyContext?.gmailBackendStatus?.tokenActive);
+  const sharedGmailAddress =
+    companyContext?.company.gmailMeta.gmailAddress ||
+    companyContext?.gmailBackendStatus?.gmailAddress ||
+    '';
+  const companyRecentAlerts = companyContext
+    ? companyContext.alerts.filter((a) => !a.isSpam && a.priority !== 'SPAM').slice(0, 6)
+    : [];
+  const deptChartData = companyContext
+    ? companyContext.kpis.departmentCounts.slice(0, 8).map((d) => ({
+        name: d.departmentName.length > 14 ? `${d.departmentName.slice(0, 12)}…` : d.departmentName,
+        departmentId: d.departmentId,
+        total: d.total,
+        pending: d.pending,
+        urgent: d.urgent,
+      }))
+    : [];
+
   const counts = {
     total: emails.length,
     critical: emails.filter((e) => e.classification === 'CRITICAL').length,
@@ -127,24 +186,56 @@ export function DashboardView({
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">Dashboard</h1>
           <p className="text-sm text-[#64748B] mt-0.5">
-            Live overview of your Gmail triage, spam protection, and personal WhatsApp alerts.
+            {companyActive && companyContext
+              ? `${companyContext.company.name} — internal email alerts, department routing, and WhatsApp delivery.`
+              : 'Live overview of your Gmail triage, spam protection, and WhatsApp alerts.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={onSyncNow}
-            disabled={syncing}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
-          >
-            <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
-            {syncing ? 'Syncing Inbox...' : 'Sync Now'}
-          </button>
+          {companyActive && companyContext?.isCompanyAdmin ? (
+            <button
+              type="button"
+              onClick={
+                sharedTokenActive
+                  ? companyContext.onSyncSharedGmail
+                  : companyContext.onConnectSharedGmail
+              }
+              disabled={companyContext.syncingGmail || companyContext.connectingGmail}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${
+                  companyContext.syncingGmail || companyContext.connectingGmail ? 'animate-spin' : ''
+                }`}
+              />
+              {companyContext.syncingGmail
+                ? 'Syncing Mail...'
+                : companyContext.connectingGmail
+                ? 'Connecting...'
+                : sharedTokenActive
+                ? 'Sync Shared Gmail'
+                : 'Connect Shared Gmail'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={syncing}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? 'Syncing Inbox...' : 'Sync Now'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onTestWhatsApp}
-            disabled={testingWhatsApp || whatsappState?.status !== 'connected'}
-            title={whatsappState?.status !== 'connected' ? 'Connect WhatsApp in Settings first' : undefined}
+            disabled={testingWhatsApp || (whatsappState?.status !== 'connected' && !whatsappState?.hasPersistedSession)}
+            title={
+              whatsappState?.status !== 'connected' && !whatsappState?.hasPersistedSession
+                ? 'Connect WhatsApp in Settings first'
+                : undefined
+            }
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white border border-[#E4E1EE] text-[#0F172A] text-sm font-medium hover:bg-[#F3F0FA] transition-colors whitespace-nowrap disabled:opacity-50"
           >
             <Send className="w-4 h-4 text-[#6D28D9]" />
@@ -153,28 +244,88 @@ export function DashboardView({
         </div>
       </div>
 
+      {/* Onboarding hint when no company workspace is active yet */}
+      {!companyActive && (
+        <div className="bg-white border border-[#DDD6FE] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-[#EDE9FE] text-[#6D28D9] flex items-center justify-center shrink-0">
+              <Users className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-[#0F172A]">
+                {pendingInviteCount > 0
+                  ? `You have ${pendingInviteCount} pending team invitation(s)`
+                  : 'Set up your team workspace'}
+              </p>
+              <p className="text-xs text-[#64748B]">
+                {pendingInviteCount > 0
+                  ? 'Accept your invitation to receive department-routed email alerts and track acknowledgements.'
+                  : 'Initialize the organization workspace once to share a company Gmail inbox, configure departments, and invite employees.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('team')}
+            className="px-3.5 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-semibold hover:bg-[#5B21B6] whitespace-nowrap shrink-0"
+          >
+            {pendingInviteCount > 0 ? 'View Invitation' : 'Open Team Management'}
+          </button>
+        </div>
+      )}
+
       {/* Connection Status Strip */}
       <div className="bg-white border border-[#E4E1EE] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="min-w-0">
-          <p className="text-xs text-[#64748B] mb-1">Gmail Connection</p>
+          <p className="text-xs text-[#64748B] mb-1">
+            {companyActive ? 'Shared Company Gmail' : 'Gmail Connection'}
+          </p>
           <p className="text-sm font-semibold text-[#0F172A] truncate">
-            {gmailTokenActive
+            {companyActive
+              ? sharedTokenActive
+                ? 'Connected'
+                : sharedGmailAddress
+                ? 'Reconnect Required'
+                : 'Not Connected'
+              : gmailTokenActive
               ? 'Connected'
               : gmailMeta?.gmailAddress
               ? 'Reconnect Gmail'
               : 'Not Connected'}
           </p>
           <p className="text-xs text-[#64748B] truncate mt-0.5">
-            {gmailMeta?.gmailAddress || 'No Gmail linked yet'}
+            {companyActive
+              ? sharedGmailAddress || 'Not linked yet'
+              : gmailMeta?.gmailAddress || 'No Gmail linked yet'}
           </p>
-          {!gmailTokenActive && (
-            <button
-              type="button"
-              onClick={onConnectGmail}
-              className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
-            >
-              {gmailMeta?.gmailAddress ? 'Authorize Gmail sync' : 'Connect Gmail'}
-            </button>
+          {companyActive && companyContext ? (
+            companyContext.isCompanyAdmin && !sharedTokenActive ? (
+              <button
+                type="button"
+                onClick={companyContext.onConnectSharedGmail}
+                className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
+              >
+                {sharedGmailAddress ? 'Reconnect shared Gmail' : 'Connect shared Gmail'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onNavigate('settings')}
+                className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
+              >
+                Manage in Settings
+              </button>
+            )
+          ) : (
+            !gmailTokenActive && (
+              <button
+                type="button"
+                onClick={onConnectGmail}
+                className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
+              >
+                {gmailMeta?.gmailAddress ? 'Authorize Gmail sync' : 'Connect Gmail'}
+              </button>
+            )
           )}
         </div>
         <div className="min-w-0">
@@ -215,10 +366,14 @@ export function DashboardView({
         <div className="min-w-0">
           <p className="text-xs text-[#64748B] mb-1">Last Gmail Sync</p>
           <p className="text-sm font-semibold text-[#0F172A] tabular-nums">
-            {formatDateTime(gmailMeta?.lastSyncTime)}
+            {formatDateTime(
+              companyActive ? companyContext?.company.gmailMeta.lastSyncTime : gmailMeta?.lastSyncTime
+            )}
           </p>
           <p className="text-xs text-[#64748B] mt-0.5">
-            {gmailMeta?.historyId ? 'History tracking active' : 'Full inbox ready'}
+            {(companyActive ? companyContext?.company.gmailMeta.historyId : gmailMeta?.historyId)
+              ? 'History tracking active'
+              : 'Full inbox ready'}
           </p>
         </div>
         <div className="min-w-0">
@@ -289,185 +444,453 @@ export function DashboardView({
         </div>
       )}
 
-      {/* 6 KPI Stat Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
-        {kpis.map((item) => (
-          <div key={item.label} className="bg-white border border-[#E4E1EE] rounded-xl p-4">
-            <p className="text-xs text-[#64748B] mb-2">{item.label}</p>
-            <p className={`text-2xl font-bold tabular-nums ${item.tone}`}>{item.value}</p>
-          </div>
-        ))}
-      </div>
-
-      {/* Analytics + Quick Navigation */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-8 bg-white border border-[#E4E1EE] rounded-xl p-5">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h2 className="text-base font-semibold text-[#0F172A]">Classification Breakdown</h2>
-              <p className="text-xs text-[#64748B]">Real distribution across your synced emails</p>
+      {/* KPI Stat Cards */}
+      {companyActive && companyContext ? (
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+          {[
+            { label: 'Total Emails', value: companyContext.kpis.totalEmails, tone: 'text-[#0F172A]', icon: Inbox },
+            { label: 'Unread Emails', value: companyContext.kpis.unreadEmails, tone: 'text-[#6D28D9]', icon: Mail },
+            {
+              label: 'Pending Acknowledgements',
+              value: companyContext.kpis.pendingAcknowledgements,
+              tone: 'text-[#B45309]',
+              icon: Clock,
+            },
+            {
+              label: 'Acknowledged Emails',
+              value: companyContext.kpis.acknowledgedEmails,
+              tone: 'text-[#15803D]',
+              icon: CheckCircle2,
+            },
+            { label: 'Urgent Emails', value: companyContext.kpis.urgentEmails, tone: 'text-[#DC2626]', icon: AlertTriangle },
+          ].map((item) => {
+            const Icon = item.icon;
+            return (
+              <div key={item.label} className="bg-white border border-[#E4E1EE] rounded-xl p-4 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-[#64748B] truncate">{item.label}</p>
+                  <Icon className="w-4 h-4 text-[#94A3B8] shrink-0" />
+                </div>
+                <p className={`text-2xl font-bold tabular-nums ${item.tone}`}>{item.value}</p>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+          {kpis.map((item) => (
+            <div key={item.label} className="bg-white border border-[#E4E1EE] rounded-xl p-4">
+              <p className="text-xs text-[#64748B] mb-2">{item.label}</p>
+              <p className={`text-2xl font-bold tabular-nums ${item.tone}`}>{item.value}</p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('analytics')}
-              className="text-xs font-medium text-[#6D28D9] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              Full analytics
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          {emails.length === 0 ? (
-            <div className="h-[220px] flex flex-col items-center justify-center text-center border border-dashed border-[#DDD6FE] rounded-xl bg-[#F8F7FC]/60 p-6">
-              <Mail className="w-8 h-8 text-[#6D28D9] mb-2" />
-              <p className="text-sm font-medium text-[#0F172A] mb-1">No emails synced yet</p>
-              <p className="text-xs text-[#64748B] max-w-xs mb-3">
-                {gmailTokenActive
-                  ? 'Click Sync Now to fetch messages from your real Gmail inbox and run Gemini AI classification.'
-                  : 'Connect your personal Gmail account with read-only OAuth to fetch and classify your emails.'}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {!gmailTokenActive && (
-                  <button
-                    type="button"
-                    onClick={onConnectGmail}
-                    className="px-3.5 py-1.5 rounded-lg border border-[#6D28D9] text-[#6D28D9] text-xs font-medium hover:bg-[#F5F3FF] transition-colors"
-                  >
-                    Connect Gmail
-                  </button>
-                )}
+          ))}
+        </div>
+      )}
+
+      {/* Department Breakdown (when active) OR Classification Breakdown + Quick Actions */}
+      {companyActive && companyContext ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5 bg-white border border-[#E4E1EE] rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[#0F172A]">Department Alert Volume</h2>
+                <p className="text-xs text-[#64748B]">Routed mail grouped by winning department</p>
+              </div>
+              {companyContext.isCompanyAdmin && (
                 <button
                   type="button"
-                  onClick={onSyncNow}
-                  disabled={syncing}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors"
+                  onClick={() => onNavigate('settings')}
+                  className="text-xs font-medium text-[#6D28D9] hover:underline whitespace-nowrap"
                 >
-                  {gmailTokenActive ? 'Sync Gmail Inbox' : 'Connect & Sync Gmail'}
+                  Routing rules
+                </button>
+              )}
+            </div>
+            {deptChartData.length > 0 && deptChartData.some((d) => d.total > 0) ? (
+              <div className="h-[220px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={deptChartData} margin={{ top: 8, right: 8, left: -20, bottom: 4 }}>
+                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#FFFFFF',
+                        border: '1px solid #E4E1EE',
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Bar dataKey="total" name="Alerts" radius={[6, 6, 0, 0]} maxBarSize={44}>
+                      {deptChartData.map((entry, idx) => (
+                        <Cell key={entry.departmentId} fill={DEPT_COLORS[idx % DEPT_COLORS.length]} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="h-[220px] flex flex-col items-center justify-center text-center border border-dashed border-[#DDD6FE] rounded-xl bg-[#F8F7FC]/60 p-6">
+                <Building2 className="w-7 h-7 text-[#6D28D9] mb-2" />
+                <p className="text-sm font-medium text-[#0F172A] mb-1">No routed mail yet</p>
+                <p className="text-xs text-[#64748B] max-w-xs">
+                  Sync the shared company Gmail account to populate department counts.
+                </p>
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-4 bg-white border border-[#E4E1EE] rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-[#0F172A]">Department Counts</h2>
+              <button
+                type="button"
+                onClick={() => companyContext.onOpenMailAlerts({ ackStatus: 'PENDING' })}
+                className="text-xs font-medium text-[#6D28D9] hover:underline whitespace-nowrap"
+              >
+                View pending
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-[#64748B] border-b border-[#E4E1EE]">
+                    <th className="py-2 font-medium">Department</th>
+                    <th className="py-2 font-medium text-right">Total</th>
+                    <th className="py-2 font-medium text-right">Pending</th>
+                    <th className="py-2 font-medium text-right">Urgent</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {companyContext.kpis.departmentCounts.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-6 text-center text-[#64748B]">
+                        No departments configured yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    companyContext.kpis.departmentCounts.map((dept) => (
+                      <tr
+                        key={dept.departmentId}
+                        className="hover:bg-[#F8F7FC] cursor-pointer transition-colors"
+                        onClick={() => companyContext.onOpenMailAlerts({ departmentId: dept.departmentId })}
+                      >
+                        <td className="py-2.5 font-medium text-[#0F172A] truncate max-w-[130px]">
+                          {dept.departmentName}
+                        </td>
+                        <td className="py-2.5 text-right tabular-nums text-[#334155]">{dept.total}</td>
+                        <td className="py-2.5 text-right tabular-nums text-[#B45309] font-medium">{dept.pending}</td>
+                        <td className="py-2.5 text-right tabular-nums text-[#DC2626] font-medium">{dept.urgent}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="lg:col-span-3 bg-white border border-[#E4E1EE] rounded-xl p-5 flex flex-col justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-[#0F172A] mb-1">Quick Actions</h2>
+              <p className="text-xs text-[#64748B] mb-4">Jump to an internal module</p>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => companyContext.onOpenMailAlerts({ ackStatus: 'MY_PENDING' })}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-xs font-medium text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Inbox className="w-4 h-4 text-[#6D28D9]" />
+                    Mail Alerts
+                  </span>
+                  <span className="text-[#64748B] tabular-nums">{companyContext.kpis.totalEmails}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('team')}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-xs font-medium text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Users className="w-4 h-4 text-[#6D28D9]" />
+                    Team Management
+                  </span>
+                  <span className="text-[#64748B] tabular-nums">{companyContext.memberCount}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('notifications')}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-xs font-medium text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Bell className="w-4 h-4 text-[#6D28D9]" />
+                    Notifications
+                  </span>
+                  <span className="text-[#64748B] tabular-nums">{notifications.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings')}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-xs font-medium text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <QrCode className="w-4 h-4 text-[#6D28D9]" />
+                    Settings &amp; Routing
+                  </span>
+                  <Settings className="w-3.5 h-3.5 text-[#94A3B8]" />
                 </button>
               </div>
             </div>
-          ) : (
-            <div className="h-[220px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
-                  <XAxis dataKey="category" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
-                  <Tooltip
-                    cursor={{ fill: '#F3F0FA' }}
-                    contentStyle={{
-                      background: '#FFFFFF',
-                      border: '1px solid #E4E1EE',
-                      borderRadius: '10px',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Bar dataKey="count" radius={[6, 6, 0, 0]}>
-                    {chartData.map((entry) => (
-                      <Cell key={entry.key} fill={CHART_COLORS[entry.key]} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
+          </div>
         </div>
-
-        {/* Quick Links & Status Card */}
-        <div className="lg:col-span-4 bg-white border border-[#E4E1EE] rounded-xl p-5 flex flex-col justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-[#0F172A] mb-1">Quick Actions</h2>
-            <p className="text-xs text-[#64748B] mb-4">Jump directly to a workspace module</p>
-            <div className="space-y-2">
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8 bg-white border border-[#E4E1EE] rounded-xl p-5">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-[#0F172A]">Classification Breakdown</h2>
+                <p className="text-xs text-[#64748B]">Real distribution across your synced emails</p>
+              </div>
               <button
                 type="button"
-                onClick={() => onNavigate('inbox')}
-                className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
+                onClick={() => onNavigate('analytics')}
+                className="text-xs font-medium text-[#6D28D9] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
               >
-                <span className="inline-flex items-center gap-2.5 font-medium">
-                  <Inbox className="w-4 h-4 text-[#6D28D9]" />
-                  View All Emails
-                </span>
-                <span className="text-xs text-[#64748B] tabular-nums">{counts.total}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('notifications')}
-                className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
-              >
-                <span className="inline-flex items-center gap-2.5 font-medium">
-                  <Bell className="w-4 h-4 text-[#6D28D9]" />
-                  WhatsApp Notifications
-                </span>
-                <span className="text-xs text-[#64748B] tabular-nums">{notifications.length}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('settings')}
-                className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
-              >
-                <span className="inline-flex items-center gap-2.5 font-medium">
-                  <QrCode className="w-4 h-4 text-[#6D28D9]" />
-                  WhatsApp QR &amp; Settings
-                </span>
-                <Settings className="w-4 h-4 text-[#94A3B8]" />
+                Full analytics
+                <ArrowUpRight className="w-3.5 h-3.5" />
               </button>
             </div>
+            {emails.length === 0 ? (
+              <div className="h-[220px] flex flex-col items-center justify-center text-center border border-dashed border-[#DDD6FE] rounded-xl bg-[#F8F7FC]/60 p-6">
+                <Mail className="w-8 h-8 text-[#6D28D9] mb-2" />
+                <p className="text-sm font-medium text-[#0F172A] mb-1">No emails synced yet</p>
+                <p className="text-xs text-[#64748B] max-w-xs mb-3">
+                  {gmailTokenActive
+                    ? 'Click Sync Now to fetch messages from your Gmail inbox and run Gemini AI classification.'
+                    : 'Connect your Gmail account with read-only OAuth to fetch and classify your emails.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {!gmailTokenActive && (
+                    <button
+                      type="button"
+                      onClick={onConnectGmail}
+                      className="px-3.5 py-1.5 rounded-lg border border-[#6D28D9] text-[#6D28D9] text-xs font-medium hover:bg-[#F5F3FF] transition-colors"
+                    >
+                      Connect Gmail
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onSyncNow}
+                    disabled={syncing}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors"
+                  >
+                    {gmailTokenActive ? 'Sync Gmail Inbox' : 'Connect & Sync Gmail'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="h-[220px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
+                    <XAxis dataKey="category" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <Tooltip
+                      cursor={{ fill: '#F3F0FA' }}
+                      contentStyle={{
+                        background: '#FFFFFF',
+                        border: '1px solid #E4E1EE',
+                        borderRadius: '10px',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Bar dataKey="count" radius={[6, 6, 0, 0]}>
+                      {chartData.map((entry) => (
+                        <Cell key={entry.key} fill={CHART_COLORS[entry.key]} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </div>
 
-          {whatsappState?.status !== 'connected' && (
-            <div className="p-3.5 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-xs text-[#4C1D95] leading-relaxed">
-              Personal WhatsApp Web is not currently linked. Open Settings to view the QR linking setup or check your deployed worker status.
+          {/* Quick Links & Status Card */}
+          <div className="lg:col-span-4 bg-white border border-[#E4E1EE] rounded-xl p-5 flex flex-col justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-[#0F172A] mb-1">Quick Actions</h2>
+              <p className="text-xs text-[#64748B] mb-4">Jump directly to a workspace module</p>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('inbox')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2.5 font-medium">
+                    <Inbox className="w-4 h-4 text-[#6D28D9]" />
+                    Mail Alerts
+                  </span>
+                  <span className="text-xs text-[#64748B] tabular-nums">{counts.total}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('team')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2.5 font-medium">
+                    <Users className="w-4 h-4 text-[#6D28D9]" />
+                    Team Management
+                  </span>
+                  <ArrowUpRight className="w-4 h-4 text-[#94A3B8]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('notifications')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2.5 font-medium">
+                    <Bell className="w-4 h-4 text-[#6D28D9]" />
+                    Notifications
+                  </span>
+                  <span className="text-xs text-[#64748B] tabular-nums">{notifications.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
+                >
+                  <span className="inline-flex items-center gap-2.5 font-medium">
+                    <QrCode className="w-4 h-4 text-[#6D28D9]" />
+                    WhatsApp QR &amp; Settings
+                  </span>
+                  <Settings className="w-4 h-4 text-[#94A3B8]" />
+                </button>
+              </div>
             </div>
-          )}
+
+            {whatsappState?.status !== 'connected' && (
+              <div className="p-3.5 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-xs text-[#4C1D95] leading-relaxed">
+                WhatsApp Web is not currently linked. Open Settings to view the QR linking setup or check your deployed worker status.
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Recent Important/Critical + Spam Highlights */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white border border-[#E4E1EE] rounded-xl p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-base font-semibold text-[#0F172A]">Important &amp; Critical Emails</h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('important')}
-              className="text-xs font-medium text-[#6D28D9] hover:underline whitespace-nowrap"
-            >
-              View all
-            </button>
-          </div>
-          {recentHighPriority.length === 0 ? (
-            <p className="text-sm text-[#64748B] py-6 text-center">
-              No critical or important emails detected yet.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#E4E1EE]">
-              {recentHighPriority.map((email) => (
+          {companyActive && companyContext ? (
+            <>
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h2 className="text-base font-semibold text-[#0F172A]">Recent Email Alerts</h2>
+                  <p className="text-xs text-[#64748B]">Click an alert to view details or explicitly acknowledge receipt</p>
+                </div>
                 <button
-                  key={email.emailId}
                   type="button"
-                  onClick={() => onSelectEmail(email)}
-                  className="w-full text-left py-3 first:pt-0 last:pb-0 hover:bg-[#F8F7FC] -mx-2 px-2 rounded-lg transition-colors"
+                  onClick={() => companyContext.onOpenMailAlerts({ ackStatus: 'ALL' })}
+                  className="text-xs font-medium text-[#6D28D9] hover:underline whitespace-nowrap"
                 >
-                  <div className="flex items-center justify-between gap-3 mb-1">
-                    <span className="text-sm font-semibold text-[#0F172A] truncate">
-                      {email.subject}
-                    </span>
-                    <span
-                      className={`text-xs font-semibold shrink-0 tabular-nums ${
-                        email.classification === 'CRITICAL' ? 'text-[#DC2626]' : 'text-[#6D28D9]'
-                      }`}
-                    >
-                      {email.classification} · {email.importanceScore}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#475569] line-clamp-1 mb-1">
-                    {email.aiSummary || email.bodyPreview}
-                  </p>
-                  <p className="text-xs text-[#64748B] truncate">
-                    {email.sender} · {formatDateTime(email.receivedAt)}
-                  </p>
+                  All alerts
                 </button>
-              ))}
-            </div>
+              </div>
+              {companyRecentAlerts.length === 0 ? (
+                <p className="text-sm text-[#64748B] py-6 text-center">
+                  No email alerts routed to your account yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-[#E4E1EE]">
+                  {companyRecentAlerts.map((alert) => {
+                    const isRead = alert.readByUserIds.includes(companyContext.currentUserId);
+                    const userAcked = alert.acknowledgedUserIds.includes(companyContext.currentUserId);
+                    return (
+                      <button
+                        key={alert.alertId}
+                        type="button"
+                        onClick={() => companyContext.onOpenAlert(alert)}
+                        className="w-full text-left py-3 first:pt-0 last:pb-0 hover:bg-[#F8F7FC] -mx-2 px-2 rounded-lg transition-colors"
+                      >
+                        <div className="flex items-center justify-between gap-3 mb-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${priorityBadgeTone(alert.priority)}`}>
+                              {alert.priority}
+                            </span>
+                            <span className="text-[11px] font-medium text-[#5B21B6] shrink-0">
+                              {alert.departmentName || 'Unassigned'}
+                            </span>
+                            {!isRead && (
+                              <span className="text-[10px] font-semibold text-[#0F172A] shrink-0">• Unread</span>
+                            )}
+                          </div>
+                          <span
+                            className={`text-[11px] font-medium shrink-0 tabular-nums ${
+                              userAcked || (alert.pendingCount === 0 && alert.acknowledgedCount > 0)
+                                ? 'text-[#15803D]'
+                                : 'text-[#B45309]'
+                            }`}
+                          >
+                            {userAcked ? 'Acked by you' : `${alert.acknowledgedCount}/${alert.assignedUserIds.length} ack`}
+                          </span>
+                        </div>
+                        <p className={`text-sm truncate ${isRead ? 'font-medium text-[#334155]' : 'font-semibold text-[#0F172A]'}`}>
+                          {alert.subject || '(No subject)'}
+                        </p>
+                        <p className="text-xs text-[#64748B] truncate mt-0.5">
+                          {alert.sender || alert.senderEmail} · {formatDateTime(alert.receivedAt)}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-base font-semibold text-[#0F172A]">Important &amp; Critical Emails</h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('important')}
+                  className="text-xs font-medium text-[#6D28D9] hover:underline whitespace-nowrap"
+                >
+                  View all
+                </button>
+              </div>
+              {recentHighPriority.length === 0 ? (
+                <p className="text-sm text-[#64748B] py-6 text-center">
+                  No critical or important emails detected yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-[#E4E1EE]">
+                  {recentHighPriority.map((email) => (
+                    <button
+                      key={email.emailId}
+                      type="button"
+                      onClick={() => onSelectEmail(email)}
+                      className="w-full text-left py-3 first:pt-0 last:pb-0 hover:bg-[#F8F7FC] -mx-2 px-2 rounded-lg transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-3 mb-1">
+                        <span className="text-sm font-semibold text-[#0F172A] truncate">
+                          {email.subject}
+                        </span>
+                        <span
+                          className={`text-xs font-semibold shrink-0 tabular-nums ${
+                            email.classification === 'CRITICAL' ? 'text-[#DC2626]' : 'text-[#6D28D9]'
+                          }`}
+                        >
+                          {email.classification} · {email.importanceScore}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#475569] line-clamp-1 mb-1">
+                        {email.aiSummary || email.bodyPreview}
+                      </p>
+                      <p className="text-xs text-[#64748B] truncate">
+                        {email.sender} · {formatDateTime(email.receivedAt)}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
 

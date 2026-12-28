@@ -668,14 +668,14 @@ app.post(
   }
 );
 
-// --- Company Edition APIs (strictly scoped by companyId + encrypted backend Gmail token vault) ---
+// --- Shared Company Gmail & Alert Dispatch APIs (encrypted backend token vault) ---
 const companyUserLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 45,
   keyGenerator: perUserKey,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many company workspace requests. Please wait a moment and try again.' },
+  message: { error: 'Too many organization alert requests. Please wait a moment and try again.' },
 });
 
 const companyGmailConnectSchema = z.object({
@@ -822,7 +822,7 @@ app.post(
     const tokenEntry = retrieveCompanyGmailToken(companyId);
     if (!tokenEntry) {
       res.status(401).json({
-        error: 'Shared company Gmail session is not connected or has expired. Please reconnect in Company Settings.',
+        error: 'Shared company Gmail session is not connected or has expired. Please reconnect in Settings.',
         code: 'GMAIL_TOKEN_MISSING',
       });
       return;
@@ -833,7 +833,7 @@ app.post(
       !isAdminUser(req.authUser)
     ) {
       res.status(403).json({
-        error: 'Only the Company Admin who linked the shared Gmail session can run backend sync.',
+        error: 'Only the Admin who linked the shared Gmail session can run backend sync.',
       });
       return;
     }
@@ -861,6 +861,9 @@ app.post(
           spam_indicators: string[];
         } | null = null;
 
+        const heuristicSpamScore = msg.spamHeuristicScore ?? 0;
+        const heuristicIsSpam = heuristicSpamScore >= 60;
+
         if (parsed.data.classifyEmails && isGeminiConfigured()) {
           try {
             classification = await classifyEmailWithGemini({
@@ -871,7 +874,7 @@ app.post(
               receivedAt: msg.receivedAt,
               attachmentsMeta: msg.attachments,
               metadataSpamSignals: msg.spamSignals,
-              metadataSpamScore: msg.spamScore,
+              metadataSpamScore: heuristicSpamScore,
               summaryLength: 'short',
               spamDetectionEnabled: parsed.data.spamDetectionEnabled,
             });
@@ -882,14 +885,14 @@ app.post(
 
         classifiedMessages.push({
           ...msg,
-          classification: classification?.classification || (msg.isSpam ? 'SPAM' : 'IMPORTANT'),
-          importanceScore: classification?.importance_score ?? (msg.isSpam ? 5 : 65),
-          urgency: classification?.urgency || (msg.isSpam ? 'none' : 'medium'),
+          classification: classification?.classification || (heuristicIsSpam ? 'SPAM' : 'IMPORTANT'),
+          importanceScore: classification?.importance_score ?? (heuristicIsSpam ? 5 : 65),
+          urgency: classification?.urgency || (heuristicIsSpam ? 'none' : 'medium'),
           aiSummary: classification?.short_summary || msg.bodyPreview || '',
           actionRequired: classification?.action_required || '',
           deadline: classification?.deadline || '',
-          isSpam: Boolean(classification?.is_spam ?? msg.isSpam),
-          spamScore: classification?.spam_score ?? msg.spamScore ?? 0,
+          isSpam: Boolean(classification?.is_spam ?? heuristicIsSpam),
+          spamScore: classification?.spam_score ?? heuristicSpamScore,
         });
       }
 
@@ -931,6 +934,16 @@ app.post(
     const parsed = companyEmailNotifySchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid email notification payload.' });
+      return;
+    }
+    const tokenEntry = retrieveCompanyGmailToken(companyId);
+    const isAuthorizedOperator =
+      isAdminUser(req.authUser) ||
+      Boolean(tokenEntry?.connectedByUid && tokenEntry.connectedByUid === req.authUser!.uid);
+    if (!isAuthorizedOperator) {
+      res.status(403).json({
+        error: 'Only an authorized Admin managing the shared Gmail inbox can send email alerts.',
+      });
       return;
     }
     const result = await sendCompanyEmailAlert(parsed.data);

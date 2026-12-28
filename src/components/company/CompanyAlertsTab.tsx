@@ -327,7 +327,7 @@ export function CompanyAlertsTab({
           {!selectedAlert ? (
             <div className="h-64 flex flex-col items-center justify-center text-center text-[#64748B]">
               <MailOpen className="w-7 h-7 text-[#94A3B8] mb-2" />
-              <p className="text-sm font-medium text-[#475569]">Select a company mail alert</p>
+              <p className="text-sm font-medium text-[#475569]">Select a mail alert</p>
               <p className="text-xs mt-1">View routing details, delivery status, and acknowledge explicitly.</p>
             </div>
           ) : (

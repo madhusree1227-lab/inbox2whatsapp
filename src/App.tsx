@@ -12,7 +12,9 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
-  Building2,
+  Users,
+  RefreshCw,
+  MailCheck,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
@@ -126,17 +128,20 @@ import { NotificationsView } from './components/NotificationsView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { SettingsView, type WhatsAppTestResult } from './components/SettingsView';
 import { PrivacyPolicyView } from './components/PrivacyPolicyView';
-import { CompanyEditionView } from './components/company/CompanyEditionView';
+import { CompanyAlertsTab } from './components/company/CompanyAlertsTab';
+import { TeamManagementView } from './components/TeamManagementView';
+import { useCompanyWorkspace } from './hooks/useCompanyWorkspace';
+import type { CompanyEmailFilterState } from './types/company';
 import { isPrivacyRoute } from './utils/routes';
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'inbox', label: 'Inbox', icon: Inbox },
+  { id: 'inbox', label: 'Mail Alerts', icon: Inbox },
   { id: 'important', label: 'Important Emails', icon: Star },
   { id: 'spam', label: 'Spam Detection', icon: ShieldAlert },
   { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'team', label: 'Team Management', icon: Users },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-  { id: 'company', label: 'Company Edition', icon: Building2 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -154,6 +159,8 @@ export default function App() {
   const [authInfoNotice, setAuthInfoNotice] = useState<string | null>(null);
 
   const [activeView, setActiveView] = useState<AppView>('dashboard');
+  const [mailAlertsFilter, setMailAlertsFilter] = useState<Partial<CompanyEmailFilterState>>({});
+  const [selectedMailAlertId, setSelectedMailAlertId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null);
 
@@ -288,6 +295,14 @@ export default function App() {
     }
     return idToken;
   }, []);
+
+  const companyWorkspace = useCompanyWorkspace({
+    user,
+    userEmailVerified,
+    requireIdToken,
+    whatsappState,
+    showToast,
+  });
 
   const handleApiFailure = useCallback(
     (err: unknown, fallbackMessage: string) => {
@@ -2014,7 +2029,11 @@ export default function App() {
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeView === item.id;
-                const showBadge = item.id === 'notifications' && unreadAlertCount > 0;
+                const showNotifBadge = item.id === 'notifications' && unreadAlertCount > 0;
+                const showAckBadge =
+                  item.id === 'inbox' &&
+                  Boolean(companyWorkspace.company) &&
+                  companyWorkspace.myPendingAckCount > 0;
                 return (
                   <button
                     key={item.id}
@@ -2030,12 +2049,20 @@ export default function App() {
                       <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#6D28D9]' : 'text-[#64748B]'}`} />
                       <span className="truncate">{item.label}</span>
                     </span>
-                    {showBadge && (
+                    {showNotifBadge && (
                       <span
                         aria-label={`${unreadAlertCount} unread notifications`}
                         className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[#DC2626] text-white text-[11px] font-bold leading-none shrink-0"
                       >
                         {unreadAlertCount > 99 ? '99+' : unreadAlertCount}
+                      </span>
+                    )}
+                    {showAckBadge && (
+                      <span
+                        aria-label={`${companyWorkspace.myPendingAckCount} alerts pending acknowledgement`}
+                        className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[#D97706] text-white text-[11px] font-bold leading-none shrink-0"
+                      >
+                        {companyWorkspace.myPendingAckCount > 99 ? '99+' : companyWorkspace.myPendingAckCount}
                       </span>
                     )}
                   </button>
@@ -2208,7 +2235,28 @@ export default function App() {
             </div>
           )}
 
-          <main className="flex-1 p-5 sm:p-7 lg:p-8 max-w-7xl w-full mx-auto">
+          <main className="flex-1 p-5 sm:p-7 lg:p-8 max-w-7xl w-full mx-auto space-y-5">
+            {companyWorkspace.pendingInvites.length > 0 && !companyWorkspace.activeCompanyId && (
+              <div className="bg-[#F5F3FF] border border-[#DDD6FE] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2 text-[#4C1D95] min-w-0">
+                  <MailCheck className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                  <span className="font-medium truncate">
+                    Invitation to join <strong>{companyWorkspace.pendingInvites[0].companyName}</strong> ({user.email}).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={companyWorkspace.acceptingInviteId === companyWorkspace.pendingInvites[0].inviteId}
+                  onClick={() => void companyWorkspace.acceptInvite(companyWorkspace.pendingInvites[0])}
+                  className="px-3 py-1.5 rounded-lg bg-[#6D28D9] text-white font-semibold hover:bg-[#5B21B6] disabled:opacity-60 whitespace-nowrap"
+                >
+                  {companyWorkspace.acceptingInviteId === companyWorkspace.pendingInvites[0].inviteId
+                    ? 'Joining...'
+                    : 'Accept Invitation'}
+                </button>
+              </div>
+            )}
+
             {activeView === 'dashboard' && (
               <DashboardView
                 emails={emails}
@@ -2226,26 +2274,124 @@ export default function App() {
                 onTestWhatsApp={handleTestWhatsApp}
                 onNavigate={navigate}
                 onSelectEmail={selectEmailFromDashboard}
+                pendingInviteCount={companyWorkspace.pendingInvites.length}
+                companyContext={
+                  companyWorkspace.company
+                    ? {
+                        company: companyWorkspace.company,
+                        kpis: companyWorkspace.kpis,
+                        alerts: companyWorkspace.alerts,
+                        isCompanyAdmin: companyWorkspace.isCompanyAdmin,
+                        gmailBackendStatus: companyWorkspace.gmailBackendStatus,
+                        connectingGmail: companyWorkspace.connectingGmail,
+                        syncingGmail: companyWorkspace.syncingGmail,
+                        currentUserId: user.uid,
+                        memberCount: companyWorkspace.members.length,
+                        onConnectSharedGmail: () => void companyWorkspace.connectSharedGmail(),
+                        onSyncSharedGmail: () => void companyWorkspace.syncSharedGmail(false),
+                        onOpenAlert: (alert) => {
+                          setSelectedMailAlertId(alert.alertId);
+                          setMailAlertsFilter({ ackStatus: 'ALL', departmentId: 'ALL' });
+                          navigate('inbox');
+                        },
+                        onOpenMailAlerts: (filter) => {
+                          setSelectedMailAlertId(null);
+                          setMailAlertsFilter(filter || { ackStatus: 'ALL', departmentId: 'ALL' });
+                          navigate('inbox');
+                        },
+                      }
+                    : null
+                }
               />
             )}
 
-            {(activeView === 'inbox' || activeView === 'important' || activeView === 'spam') && (
-              <EmailsView
-                mode={activeView}
-                emails={emails}
-                selectedEmail={selectedEmail}
-                gmailTokenActive={Boolean(gmailToken)}
-                gmailAddress={gmailMeta?.gmailAddress}
-                syncing={syncing}
-                reanalyzingId={reanalyzingId}
-                sendingAlertId={sendingAlertId}
-                onSelectEmail={setSelectedEmail}
-                onSyncNow={() => void handleSyncNow()}
-                onConnectGmail={() => void handleConnectGmail()}
-                onOverrideClassification={handleOverrideClassification}
-                onReanalyze={handleReanalyze}
-                onManualWhatsAppAlert={handleManualWhatsAppAlert}
-              />
+            {activeView === 'inbox' && companyWorkspace.company && companyWorkspace.currentMember ? (
+              <div className="space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">Mail Alerts</h1>
+                      {companyWorkspace.myPendingAckCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setMailAlertsFilter({ ackStatus: 'MY_PENDING', departmentId: 'ALL' })}
+                          className="px-2 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] text-xs font-semibold tabular-nums whitespace-nowrap"
+                        >
+                          {companyWorkspace.myPendingAckCount} pending your ack
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-sm text-[#64748B] mt-0.5">
+                      Shared company emails routed by department. Opening an email never marks it acknowledged.
+                    </p>
+                  </div>
+                  {companyWorkspace.isCompanyAdmin && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        companyWorkspace.gmailBackendStatus?.tokenActive
+                          ? void companyWorkspace.syncSharedGmail(false)
+                          : void companyWorkspace.connectSharedGmail()
+                      }
+                      disabled={companyWorkspace.syncingGmail || companyWorkspace.connectingGmail}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60 self-start sm:self-auto"
+                    >
+                      <RefreshCw
+                        className={`w-4 h-4 ${
+                          companyWorkspace.syncingGmail || companyWorkspace.connectingGmail ? 'animate-spin' : ''
+                        }`}
+                      />
+                      {companyWorkspace.syncingGmail
+                        ? 'Syncing Mail...'
+                        : companyWorkspace.connectingGmail
+                          ? 'Connecting...'
+                          : companyWorkspace.gmailBackendStatus?.tokenActive
+                            ? 'Sync Shared Gmail'
+                            : 'Connect Shared Gmail'}
+                    </button>
+                  )}
+                </div>
+
+                {companyWorkspace.realtimeError && (
+                  <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-xl px-4 py-3 flex items-center gap-2 text-xs text-[#991B1B]">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{companyWorkspace.realtimeError}</span>
+                  </div>
+                )}
+
+                <CompanyAlertsTab
+                  companyId={companyWorkspace.company.companyId}
+                  alerts={companyWorkspace.alerts}
+                  departments={companyWorkspace.departments}
+                  members={companyWorkspace.members}
+                  notificationLogs={companyWorkspace.notificationLogs}
+                  currentMember={companyWorkspace.currentMember}
+                  initialFilter={mailAlertsFilter}
+                  initialSelectedAlertId={selectedMailAlertId}
+                  onMarkRead={companyWorkspace.markAlertRead}
+                  onAcknowledge={companyWorkspace.acknowledgeAlert}
+                  onRetryNotifications={companyWorkspace.retryAlertNotifications}
+                />
+              </div>
+            ) : (
+              (activeView === 'inbox' || activeView === 'important' || activeView === 'spam') && (
+                <EmailsView
+                  mode={activeView}
+                  emails={emails}
+                  selectedEmail={selectedEmail}
+                  gmailTokenActive={Boolean(gmailToken)}
+                  gmailAddress={gmailMeta?.gmailAddress}
+                  syncing={syncing}
+                  reanalyzingId={reanalyzingId}
+                  sendingAlertId={sendingAlertId}
+                  onSelectEmail={setSelectedEmail}
+                  onSyncNow={() => void handleSyncNow()}
+                  onConnectGmail={() => void handleConnectGmail()}
+                  onOverrideClassification={handleOverrideClassification}
+                  onReanalyze={handleReanalyze}
+                  onManualWhatsAppAlert={handleManualWhatsAppAlert}
+                />
+              )
             )}
 
             {activeView === 'notifications' && (
@@ -2264,19 +2410,10 @@ export default function App() {
               />
             )}
 
+            {activeView === 'team' && <TeamManagementView workspace={companyWorkspace} />}
+
             {activeView === 'analytics' && (
               <AnalyticsView emails={emails} notifications={notifications} />
-            )}
-
-            {activeView === 'company' && (
-              <CompanyEditionView
-                user={user}
-                requireIdToken={requireIdToken}
-                whatsappState={whatsappState}
-                health={health}
-                showToast={showToast}
-                onNavigateSettings={() => navigate('settings')}
-              />
             )}
 
             {activeView === 'settings' && (
@@ -2316,13 +2453,36 @@ export default function App() {
                 onRunAdminDiagnostics={(options) => handleRunAdminDiagnostics(options.probeBrowser)}
                 onDeleteAllData={handleDeleteAllData}
                 onLogout={handleLogout}
+                companyContext={
+                  companyWorkspace.company
+                    ? {
+                        company: companyWorkspace.company,
+                        departments: companyWorkspace.departments,
+                        rules: companyWorkspace.rules,
+                        isCompanyAdmin: companyWorkspace.isCompanyAdmin,
+                        gmailBackendStatus: companyWorkspace.gmailBackendStatus,
+                        connectingGmail: companyWorkspace.connectingGmail,
+                        syncingGmail: companyWorkspace.syncingGmail,
+                        onConnectSharedGmail: () => void companyWorkspace.connectSharedGmail(),
+                        onDisconnectSharedGmail: () => void companyWorkspace.disconnectSharedGmail(),
+                        onSyncSharedGmail: (force) => void companyWorkspace.syncSharedGmail(Boolean(force)),
+                        onUpdateChannelSettings: companyWorkspace.updateChannelSettings,
+                        onCreateDepartment: companyWorkspace.createDepartment,
+                        onUpdateDepartment: companyWorkspace.updateDepartment,
+                        onDeleteDepartment: companyWorkspace.deleteDepartment,
+                        onSaveRule: companyWorkspace.saveRule,
+                        onDeleteRule: companyWorkspace.deleteRule,
+                        onSaveCompanyAlertRules: companyWorkspace.saveCompanyAlertRules,
+                      }
+                    : null
+                }
               />
             )}
           </main>
 
           <footer className="border-t border-[#E4E1EE] bg-white/80 mt-auto">
             <div className="max-w-7xl w-full mx-auto px-5 sm:px-7 lg:px-8 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#64748B]">
-              <span>inBox2Whatsapp — Multi-User Email to WhatsApp Alerts</span>
+              <span>inBox2Whatsapp — Internal Email Alert &amp; Team Management</span>
               <div className="flex flex-wrap items-center gap-4">
                 <span>
                   Support:{' '}

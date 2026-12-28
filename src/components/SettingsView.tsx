@@ -18,6 +18,8 @@ import {
   Plus,
   X,
   Activity,
+  Link2,
+  Unlink,
 } from 'lucide-react';
 import type {
   AlertRulesPreferences,
@@ -40,8 +42,43 @@ import {
 } from '../utils/alertRules';
 import type { BrowserPushCapabilities } from '../utils/pushNotifications';
 import { validateRecipientPhone } from '../utils/phone';
+import type {
+  BackendCompanyGmailStatus,
+  CompanyDepartment,
+  CompanyRoutingRule,
+  CompanyWorkspace,
+} from '../types/company';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ConfirmDialog } from './ConfirmDialog';
+import { CompanyRoutingTab } from './company/CompanyRoutingTab';
+
+export interface SettingsCompanyContext {
+  company: CompanyWorkspace;
+  departments: CompanyDepartment[];
+  rules: CompanyRoutingRule[];
+  isCompanyAdmin: boolean;
+  gmailBackendStatus: BackendCompanyGmailStatus | null;
+  connectingGmail: boolean;
+  syncingGmail: boolean;
+  onConnectSharedGmail: () => void;
+  onDisconnectSharedGmail: () => void;
+  onSyncSharedGmail: (force?: boolean) => void;
+  onUpdateChannelSettings: (updates: {
+    whatsappNotificationsEnabled?: boolean;
+    emailNotificationsEnabled?: boolean;
+  }) => Promise<void>;
+  onCreateDepartment: (input: { name: string; description: string; isDefault: boolean }) => Promise<void>;
+  onUpdateDepartment: (
+    deptId: string,
+    updates: Partial<Pick<CompanyDepartment, 'name' | 'description' | 'isDefault' | 'active'>>
+  ) => Promise<void>;
+  onDeleteDepartment: (deptId: string) => Promise<void>;
+  onSaveRule: (
+    rule: Omit<CompanyRoutingRule, 'ruleId' | 'companyId'> & { ruleId?: string }
+  ) => Promise<void>;
+  onDeleteRule: (ruleId: string) => Promise<void>;
+  onSaveCompanyAlertRules: (rules: AlertRulesPreferences) => Promise<void>;
+}
 
 export interface WhatsAppTestResult {
   confirmed: boolean;
@@ -90,6 +127,7 @@ interface SettingsViewProps {
   adminDiagBusy?: boolean;
   adminDiagError?: string | null;
   onRunAdminDiagnostics?: (options: { probeBrowser: boolean }) => void;
+  companyContext?: SettingsCompanyContext | null;
 }
 
 export function SettingsView({
@@ -128,6 +166,7 @@ export function SettingsView({
   adminDiagBusy = false,
   adminDiagError = null,
   onRunAdminDiagnostics,
+  companyContext = null,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<UserSettings>(settings);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -211,6 +250,12 @@ export function SettingsView({
     };
     setDraft(normalizedSettings);
     onSaveSettings(normalizedSettings);
+    if (
+      companyContext?.isCompanyAdmin &&
+      JSON.stringify(normalizedSettings.alertRules) !== JSON.stringify(companyContext.company.alertRules)
+    ) {
+      void companyContext.onSaveCompanyAlertRules(normalizedSettings.alertRules);
+    }
   };
 
   return (
@@ -668,6 +713,153 @@ export function SettingsView({
           </button>
         </div>
       </section>
+
+      {/* Section 2B: Shared Company Gmail, Departments & Email Routing Rules */}
+      {companyContext && (
+        <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-[#0F172A] flex items-center gap-2">
+                <Mail className="w-5 h-5 text-[#6D28D9]" />
+                Shared Company Gmail &amp; Routing ({companyContext.company.name})
+              </h2>
+              <p className="text-xs text-[#64748B] mt-1">
+                Connect the organization&apos;s shared Gmail inbox once. Incoming mail is routed automatically to one department and tracked for individual employee acknowledgement.
+              </p>
+            </div>
+            <span
+              className={`text-xs font-semibold ${
+                companyContext.gmailBackendStatus?.tokenActive
+                  ? 'text-[#15803D]'
+                  : companyContext.company.gmailMeta.gmailAddress
+                    ? 'text-[#B45309]'
+                    : 'text-[#64748B]'
+              }`}
+            >
+              {companyContext.gmailBackendStatus?.tokenActive
+                ? 'Active & Encrypted'
+                : companyContext.company.gmailMeta.gmailAddress
+                  ? 'Reconnect Required'
+                  : 'Not Connected'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+            <div>
+              <p className="text-xs text-[#64748B]">Shared Inbox Address</p>
+              <p className="font-medium text-[#0F172A] mt-0.5">
+                {companyContext.company.gmailMeta.gmailAddress ||
+                  companyContext.gmailBackendStatus?.gmailAddress ||
+                  'Not linked yet'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-[#64748B]">Last Successful Sync</p>
+              <p className="font-medium text-[#0F172A] mt-0.5 tabular-nums">
+                {companyContext.company.gmailMeta.lastSyncTime
+                  ? new Date(companyContext.company.gmailMeta.lastSyncTime).toLocaleString()
+                  : 'Never'}
+              </p>
+            </div>
+          </div>
+
+          {companyContext.company.gmailMeta.lastError && (
+            <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2">
+              {companyContext.company.gmailMeta.lastError}
+            </p>
+          )}
+
+          {companyContext.isCompanyAdmin && (
+            <>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={companyContext.onConnectSharedGmail}
+                  disabled={companyContext.connectingGmail}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-medium hover:bg-[#5B21B6] transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  {companyContext.connectingGmail
+                    ? 'Connecting...'
+                    : companyContext.gmailBackendStatus?.tokenActive
+                      ? 'Reconnect Shared Gmail'
+                      : 'Connect Shared Gmail'}
+                </button>
+                {companyContext.gmailBackendStatus?.tokenActive && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => companyContext.onSyncSharedGmail(false)}
+                      disabled={companyContext.syncingGmail}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#334155] hover:bg-[#F3F0FA] whitespace-nowrap disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${companyContext.syncingGmail ? 'animate-spin' : ''}`} />
+                      {companyContext.syncingGmail ? 'Syncing...' : 'Sync Shared Mail'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={companyContext.onDisconnectSharedGmail}
+                      disabled={companyContext.syncingGmail || companyContext.connectingGmail}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#475569] hover:bg-[#FEF2F2] hover:text-[#B91C1C] hover:border-[#FECACA] whitespace-nowrap disabled:opacity-60"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                      Disconnect
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5 pt-1 text-xs text-[#334155]">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={companyContext.company.whatsappNotificationsEnabled}
+                    onChange={(e) =>
+                      void companyContext.onUpdateChannelSettings({
+                        whatsappNotificationsEnabled: e.target.checked,
+                      })
+                    }
+                    className="accent-[#6D28D9]"
+                  />
+                  Send routed alerts via WhatsApp
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={companyContext.company.emailNotificationsEnabled}
+                    onChange={(e) =>
+                      void companyContext.onUpdateChannelSettings({
+                        emailNotificationsEnabled: e.target.checked,
+                      })
+                    }
+                    className="accent-[#6D28D9]"
+                  />
+                  Send routed alerts via Email{' '}
+                  {companyContext.gmailBackendStatus &&
+                    !companyContext.gmailBackendStatus.emailNotificationsConfigured && (
+                      <span className="text-[#B45309]">(set RESEND_API_KEY &amp; COMPANY_EMAIL_FROM)</span>
+                    )}
+                </label>
+              </div>
+            </>
+          )}
+
+          <div className="pt-2 border-t border-[#F1F5F9]">
+            <CompanyRoutingTab
+              company={companyContext.company}
+              departments={companyContext.departments}
+              rules={companyContext.rules}
+              isCompanyAdmin={companyContext.isCompanyAdmin}
+              showAlertRules={false}
+              onCreateDepartment={companyContext.onCreateDepartment}
+              onUpdateDepartment={companyContext.onUpdateDepartment}
+              onDeleteDepartment={companyContext.onDeleteDepartment}
+              onSaveRule={companyContext.onSaveRule}
+              onDeleteRule={companyContext.onDeleteRule}
+            />
+          </div>
+        </section>
+      )}
 
       {/* Section 3: AI Settings */}
       <section className="bg-white border border-[#E4E1EE] rounded-xl p-6 space-y-4">

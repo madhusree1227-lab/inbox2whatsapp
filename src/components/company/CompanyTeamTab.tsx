@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { UserPlus, Users, Bell, Save, Ban } from 'lucide-react';
 import type {
   CompanyDepartment,
@@ -6,6 +6,7 @@ import type {
   CompanyMember,
   CompanyRole,
 } from '../../types/company';
+import { validateRecipientPhone } from '../../utils/phone';
 
 interface CompanyTeamTabProps {
   currentMember: CompanyMember;
@@ -26,7 +27,7 @@ interface CompanyTeamTabProps {
 }
 
 const ROLE_LABELS: Record<CompanyRole, string> = {
-  company_admin: 'Company Admin',
+  company_admin: 'Admin',
   team_leader: 'Team Leader',
   team_member: 'Team Member',
 };
@@ -59,6 +60,31 @@ export function CompanyTeamTab({
   );
   const [inviting, setInviting] = useState(false);
 
+  useEffect(() => {
+    setDisplayName(currentMember.displayName);
+    setWhatsappPhone(currentMember.whatsappPhone);
+    setNotifyInApp(currentMember.notifyInApp);
+    setNotifyWhatsApp(currentMember.notifyWhatsApp);
+    setNotifyEmail(currentMember.notifyEmail);
+  }, [
+    currentMember.userId,
+    currentMember.displayName,
+    currentMember.whatsappPhone,
+    currentMember.notifyInApp,
+    currentMember.notifyWhatsApp,
+    currentMember.notifyEmail,
+  ]);
+
+  useEffect(() => {
+    setInviteDeptIds((prev) => {
+      const valid = prev.filter((id) => departments.some((d) => d.deptId === id));
+      if (valid.length > 0) return valid;
+      return departments[0] ? [departments[0].deptId] : [];
+    });
+  }, [departments]);
+
+  const phoneCheck = validateRecipientPhone(whatsappPhone);
+
   const toggleInviteDept = (deptId: string) => {
     setInviteDeptIds((prev) =>
       prev.includes(deptId) ? prev.filter((id) => id !== deptId) : [...prev, deptId]
@@ -67,11 +93,12 @@ export function CompanyTeamTab({
 
   const handleSavePrefs = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!phoneCheck.valid) return;
     setSavingPrefs(true);
     try {
       await onSaveOwnPreferences({
         displayName,
-        whatsappPhone,
+        whatsappPhone: phoneCheck.normalized,
         notifyInApp,
         notifyWhatsApp,
         notifyEmail,
@@ -114,7 +141,7 @@ export function CompanyTeamTab({
         <div className="flex items-center gap-2.5">
           <Bell className="w-4 h-4 text-[#6D28D9]" />
           <div>
-            <h3 className="text-sm font-semibold text-[#0F172A]">My Company Alert Preferences</h3>
+            <h3 className="text-sm font-semibold text-[#0F172A]">My Alert Preferences</h3>
             <p className="text-xs text-[#64748B]">
               Choose how alerts routed to your departments reach you. Signed in as {currentMember.email}.
             </p>
@@ -142,8 +169,15 @@ export function CompanyTeamTab({
                 onChange={(e) => setWhatsappPhone(e.target.value)}
                 placeholder="e.g. +919876543210"
                 maxLength={32}
-                className="w-full px-3 py-2 rounded-lg border border-[#E4E1EE] text-xs tabular-nums focus:outline-none focus:border-[#6D28D9]"
+                className={`w-full px-3 py-2 rounded-lg border text-xs tabular-nums focus:outline-none ${
+                  phoneCheck.valid
+                    ? 'border-[#E4E1EE] focus:border-[#6D28D9]'
+                    : 'border-[#FCA5A5] focus:border-[#DC2626]'
+                }`}
               />
+              {!phoneCheck.valid && (
+                <span className="block text-[11px] text-[#DC2626]">{phoneCheck.error}</span>
+              )}
             </label>
           </div>
 
@@ -179,7 +213,7 @@ export function CompanyTeamTab({
 
           <button
             type="submit"
-            disabled={savingPrefs}
+            disabled={savingPrefs || !phoneCheck.valid}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-semibold hover:bg-[#5B21B6] disabled:opacity-60 whitespace-nowrap"
           >
             <Save className="w-3.5 h-3.5" />
@@ -194,9 +228,9 @@ export function CompanyTeamTab({
           <div className="flex items-center gap-2.5">
             <UserPlus className="w-4 h-4 text-[#6D28D9]" />
             <div>
-              <h3 className="text-sm font-semibold text-[#0F172A]">Invite Team Member</h3>
+              <h3 className="text-sm font-semibold text-[#0F172A]">Invite Employee</h3>
               <p className="text-xs text-[#64748B]">
-                Invited users sign in with their verified email and accept from the Company Edition page.
+                Invited employees sign in with their verified email and accept the invitation directly inside the app.
               </p>
             </div>
           </div>
@@ -218,7 +252,7 @@ export function CompanyTeamTab({
               >
                 <option value="team_member">Team Member</option>
                 <option value="team_leader">Team Leader</option>
-                <option value="company_admin">Company Admin</option>
+                <option value="company_admin">Admin</option>
               </select>
               <button
                 type="submit"
@@ -280,8 +314,8 @@ export function CompanyTeamTab({
             <h3 className="text-sm font-semibold text-[#0F172A]">Team Members ({members.length})</h3>
             <p className="text-xs text-[#64748B]">
               {isCompanyAdmin
-                ? 'Manage roles, department assignments, and active status.'
-                : 'Active colleagues assigned to your company workspace.'}
+                ? 'Manage employee roles, department assignments, and active status.'
+                : 'Active colleagues assigned to your organization.'}
             </p>
           </div>
         </div>
@@ -322,7 +356,7 @@ export function CompanyTeamTab({
                         >
                           <option value="team_member">Team Member</option>
                           <option value="team_leader">Team Leader</option>
-                          <option value="company_admin">Company Admin</option>
+                          <option value="company_admin">Admin</option>
                         </select>
                       ) : (
                         <span className="font-medium text-[#5B21B6]">{ROLE_LABELS[member.role]}</span>
