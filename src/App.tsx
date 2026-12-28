@@ -2287,6 +2287,7 @@ export default function App() {
                         syncingGmail: companyWorkspace.syncingGmail,
                         currentUserId: user.uid,
                         memberCount: companyWorkspace.members.length,
+                        recipientStats: companyWorkspace.recipientStats,
                         onConnectSharedGmail: () => void companyWorkspace.connectSharedGmail(),
                         onSyncSharedGmail: () => void companyWorkspace.syncSharedGmail(false),
                         onOpenAlert: (alert) => {

@@ -5,8 +5,11 @@ import type {
   CompanyInvitation,
   CompanyMember,
   CompanyRole,
+  EmployeeWhatsAppRecipient,
 } from '../../types/company';
+import type { EmployeeRecipientInput } from '../../utils/employeeRecipients';
 import { validateRecipientPhone } from '../../utils/phone';
+import { EmployeeRecipientsSection } from './EmployeeRecipientsSection';
 
 interface CompanyTeamTabProps {
   currentMember: CompanyMember;
@@ -24,6 +27,10 @@ interface CompanyTeamTabProps {
   onSaveOwnPreferences: (
     prefs: Pick<CompanyMember, 'displayName' | 'whatsappPhone' | 'notifyInApp' | 'notifyWhatsApp' | 'notifyEmail'>
   ) => Promise<void>;
+  whatsappRecipients: EmployeeWhatsAppRecipient[];
+  onSaveWhatsAppRecipient: (input: EmployeeRecipientInput, recipientId?: string) => Promise<void>;
+  onToggleWhatsAppRecipientStatus: (recipient: EmployeeWhatsAppRecipient) => Promise<void>;
+  onDeleteWhatsAppRecipient: (recipientId: string) => Promise<void>;
 }
 
 const ROLE_LABELS: Record<CompanyRole, string> = {
@@ -43,6 +50,10 @@ export function CompanyTeamTab({
   onRevokeInvitation,
   onUpdateMemberAdmin,
   onSaveOwnPreferences,
+  whatsappRecipients,
+  onSaveWhatsAppRecipient,
+  onToggleWhatsAppRecipientStatus,
+  onDeleteWhatsAppRecipient,
 }: CompanyTeamTabProps) {
   // Own preferences
   const [displayName, setDisplayName] = useState(currentMember.displayName);
@@ -221,6 +232,16 @@ export function CompanyTeamTab({
           </button>
         </form>
       </section>
+
+      {/* Employee WhatsApp Recipient Management */}
+      <EmployeeRecipientsSection
+        recipients={whatsappRecipients}
+        departments={departments}
+        isCompanyAdmin={isCompanyAdmin}
+        onSaveRecipient={onSaveWhatsAppRecipient}
+        onToggleStatus={onToggleWhatsAppRecipientStatus}
+        onDeleteRecipient={onDeleteWhatsAppRecipient}
+      />
 
       {/* Invite Team Member (Company Admin only) */}
       {isCompanyAdmin && (

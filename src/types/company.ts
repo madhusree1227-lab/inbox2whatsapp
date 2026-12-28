@@ -206,3 +206,40 @@ export interface BackendCompanyGmailStatus {
   connectedByEmail: string;
   emailNotificationsConfigured: boolean;
 }
+
+export interface EmployeeWhatsAppRecipient {
+  recipientId: string;
+  companyId: string;
+  employeeId: string;
+  fullName: string;
+  whatsappPhone: string;
+  position: string;
+  departmentId: string;
+  departmentName: string;
+  role: CompanyRole;
+  status: CompanyMemberStatus;
+  notifyWhatsApp: boolean;
+  linkedUserId: string;
+  createdByUid: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RoutedWhatsAppTarget {
+  recipientKey: string;
+  displayName: string;
+  whatsappPhone: string;
+  departmentId: string;
+  source: 'recipient' | 'member';
+}
+
+export interface EmployeeRecipientDashboardStats {
+  totalEmployees: number;
+  activeRecipients: number;
+  inactiveRecipients: number;
+  totalDepartments: number;
+  whatsappSent: number;
+  whatsappFailed: number;
+  whatsappSkipped: number;
+}
+

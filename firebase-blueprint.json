@@ -298,6 +298,7 @@
         "email": { "type": "string", "minLength": 3, "maxLength": 254 },
         "role": { "type": "string", "enum": ["company_admin", "team_leader", "team_member"] },
         "departmentIds": { "type": "array" },
+        "whatsappPhone": { "type": "string", "maxLength": 32 },
         "status": { "type": "string", "enum": ["pending", "accepted", "revoked", "expired"] },
         "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "invitedByName": { "type": "string", "maxLength": 120 },
@@ -343,6 +344,9 @@
         "userName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "userEmail": { "type": "string", "maxLength": 254 },
         "departmentId": { "type": "string", "maxLength": 128 },
+        "gmailMessageId": { "type": "string", "maxLength": 128 },
+        "whatsappDeliveryStatus": { "type": "string", "enum": ["queued", "sent", "delivered", "read", "failed", "skipped", "unconfigured"] },
+        "status": { "type": "string", "enum": ["acknowledged"] },
         "note": { "type": "string", "maxLength": 240 },
         "acknowledgedAt": { "type": "string", "format": "date-time" }
       },
@@ -368,6 +372,53 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["logId", "companyId", "alertId", "gmailMessageId", "userId", "channel", "status", "attempts", "updatedAt"]
+    },
+    "ServerOnlyAuditLog": {
+      "title": "Server-Authoritative Audit Log (Reserved)",
+      "description": "Immutable backend-only audit trail reserved for future Firebase Admin SDK writes. Denied to all client SDK reads/writes in Option B.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "maskedPhone": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "companyId", "action", "createdAt"]
+    },
+    "ServerOnlyWhatsAppMessageIndex": {
+      "title": "Server-Only Meta Message Index (Reserved)",
+      "description": "Reserved server-only mapping from Meta wamid to notification log for webhook correlation once Admin SDK writes are enabled.",
+      "type": "object",
+      "properties": {
+        "wamid": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["wamid", "companyId", "logId"]
+    },
+    "EmployeeWhatsAppRecipient": {
+      "title": "Employee WhatsApp Recipient",
+      "description": "Admin-managed employee recipient directory for department-based QR WhatsApp notifications.",
+      "type": "object",
+      "properties": {
+        "recipientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "whatsappPhone": { "type": "string", "minLength": 7, "maxLength": 32, "pattern": "^[0-9]{7,15}$" },
+        "position": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "departmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "departmentName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["company_admin", "team_leader", "team_member"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "notifyWhatsApp": { "type": "boolean" },
+        "linkedUserId": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientId", "companyId", "employeeId", "fullName", "whatsappPhone", "position", "departmentId", "departmentName", "role", "status", "notifyWhatsApp", "createdByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -438,6 +489,18 @@
     "/companies/{companyId}/notification_logs/{logId}": {
       "schema": { "$ref": "#/entities/CompanyNotificationLog" },
       "description": "Deduplicated per-member delivery history for company alerts."
+    },
+    "/companies/{companyId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ServerOnlyAuditLog" },
+      "description": "Reserved immutable server-authoritative audit log (client read/write denied)."
+    },
+    "/companies/{companyId}/whatsapp_recipients/{recipientId}": {
+      "schema": { "$ref": "#/entities/EmployeeWhatsAppRecipient" },
+      "description": "Admin-only employee WhatsApp recipient directory for department routing via existing QR WhatsApp session."
+    },
+    "/whatsapp_message_index/{wamid}": {
+      "schema": { "$ref": "#/entities/ServerOnlyWhatsAppMessageIndex" },
+      "description": "Reserved server-only Meta wamid lookup index (client read/write denied)."
     }
   }
 }

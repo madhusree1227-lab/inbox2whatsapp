@@ -32,6 +32,7 @@ import type {
   CompanyRole,
   CompanyRoutingRule,
   CompanyWorkspace,
+  EmployeeWhatsAppRecipient,
   UserCompanyMembershipIndex,
 } from '../types/company';
 import { sanitizeAlertRules } from '../utils/alertRules';
@@ -40,6 +41,10 @@ import {
   buildCompanyMembershipIndexId,
   buildCompanyNotificationLogId,
 } from '../utils/companyRouting';
+import {
+  validateEmployeeRecipientInput,
+  type EmployeeRecipientInput,
+} from '../utils/employeeRecipients';
 import { sanitizeFirestoreId, truncateText } from '../utils/emailParser';
 import { db, handleFirestoreError, OperationType } from './firebase';
 
@@ -1075,3 +1080,109 @@ export function subscribeCompanyNotificationLogs(
     (err) => onError(err)
   );
 }
+
+// --- Admin-only Employee WhatsApp Recipients (used by existing QR-connected WhatsApp worker) ---
+
+export async function saveEmployeeWhatsAppRecipient(
+  companyId: string,
+  actorUid: string,
+  input: EmployeeRecipientInput,
+  recipientId?: string
+): Promise<string> {
+  const validation = validateEmployeeRecipientInput(input);
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid employee recipient details.');
+  }
+
+  const safeCo = sanitizeFirestoreId(companyId);
+  const safeActor = sanitizeFirestoreId(actorUid);
+  const isNew = !recipientId;
+  const safeId = isNew ? makeRandomId('rec') : sanitizeFirestoreId(recipientId!);
+  const path = `companies/${safeCo}/whatsapp_recipients/${safeId}`;
+
+  const fields = {
+    employeeId: validation.normalizedEmployeeId,
+    fullName: truncateText(input.fullName.trim(), 120),
+    whatsappPhone: validation.normalizedPhone,
+    position: truncateText(input.position.trim(), 100),
+    departmentId: sanitizeFirestoreId(input.departmentId),
+    departmentName: truncateText(input.departmentName.trim(), 80),
+    role: input.role,
+    status: input.status,
+    notifyWhatsApp: input.notifyWhatsApp !== false,
+    linkedUserId: truncateText(String(input.linkedUserId || '').trim(), 128),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (isNew) {
+      await setDoc(doc(db, 'companies', safeCo, 'whatsapp_recipients', safeId), {
+        recipientId: safeId,
+        companyId: safeCo,
+        ...fields,
+        createdByUid: safeActor,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'companies', safeCo, 'whatsapp_recipients', safeId), fields);
+    }
+    return safeId;
+  } catch (err) {
+    handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteEmployeeWhatsAppRecipient(
+  companyId: string,
+  recipientId: string
+): Promise<void> {
+  const safeCo = sanitizeFirestoreId(companyId);
+  const safeId = sanitizeFirestoreId(recipientId);
+  try {
+    await deleteDoc(doc(db, 'companies', safeCo, 'whatsapp_recipients', safeId));
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.DELETE,
+      `companies/${safeCo}/whatsapp_recipients/${safeId}`
+    );
+  }
+}
+
+export function subscribeEmployeeWhatsAppRecipients(
+  companyId: string,
+  onData: (recipients: EmployeeWhatsAppRecipient[]) => void,
+  onError: (err: unknown) => void
+): Unsubscribe {
+  const safeCo = sanitizeFirestoreId(companyId);
+  const q = query(collection(db, 'companies', safeCo, 'whatsapp_recipients'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: EmployeeWhatsAppRecipient[] = snap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          recipientId: String(d.recipientId || docSnap.id),
+          companyId: safeCo,
+          employeeId: String(d.employeeId || ''),
+          fullName: String(d.fullName || ''),
+          whatsappPhone: String(d.whatsappPhone || ''),
+          position: String(d.position || ''),
+          departmentId: String(d.departmentId || ''),
+          departmentName: String(d.departmentName || ''),
+          role: (d.role as CompanyRole) || 'team_member',
+          status: (d.status as CompanyMemberStatus) || 'active',
+          notifyWhatsApp: d.notifyWhatsApp !== false,
+          linkedUserId: String(d.linkedUserId || ''),
+          createdByUid: String(d.createdByUid || ''),
+          createdAt: tsToIso(d.createdAt),
+          updatedAt: tsToIso(d.updatedAt),
+        };
+      });
+      list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+      onData(list);
+    },
+    (err) => onError(err)
+  );
+}
+

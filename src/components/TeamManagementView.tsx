@@ -129,6 +129,10 @@ export function TeamManagementView({ workspace }: TeamManagementViewProps) {
           onRevokeInvitation={workspace.revokeInvitation}
           onUpdateMemberAdmin={workspace.updateMemberAdmin}
           onSaveOwnPreferences={workspace.saveOwnPreferences}
+          whatsappRecipients={workspace.whatsappRecipients}
+          onSaveWhatsAppRecipient={workspace.saveWhatsAppRecipient}
+          onToggleWhatsAppRecipientStatus={workspace.toggleWhatsAppRecipientStatus}
+          onDeleteWhatsAppRecipient={workspace.deleteWhatsAppRecipient}
         />
       ) : (
         <div className="py-16 text-center text-xs text-[#64748B]">

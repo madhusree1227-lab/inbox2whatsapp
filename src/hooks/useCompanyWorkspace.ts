@@ -13,6 +13,8 @@ import type {
   CompanyRole,
   CompanyRoutingRule,
   CompanyWorkspace,
+  EmployeeRecipientDashboardStats,
+  EmployeeWhatsAppRecipient,
 } from '../types/company';
 import { connectGmailAccount } from '../lib/firebase';
 import { sendWhatsAppMessageApi } from '../lib/apiClient';
@@ -31,6 +33,7 @@ import {
   createCompanyWorkspace,
   deleteCompanyDepartment,
   deleteCompanyRoutingRule,
+  deleteEmployeeWhatsAppRecipient,
   loadPendingInvitationsForEmail,
   loadUserCompanyMemberships,
   markCompanyAlertRead,
@@ -38,6 +41,7 @@ import {
   saveCompanyMailAlertIfNew,
   saveCompanyNotificationLog,
   saveCompanyRoutingRule,
+  saveEmployeeWhatsAppRecipient,
   subscribeCompanyAlerts,
   subscribeCompanyDepartments,
   subscribeCompanyInvitations,
@@ -45,6 +49,7 @@ import {
   subscribeCompanyNotificationLogs,
   subscribeCompanyRoutingRules,
   subscribeCompanyWorkspace,
+  subscribeEmployeeWhatsAppRecipients,
   updateCompanyAlertDispatchStatus,
   updateCompanyDepartment,
   updateCompanyMemberAdmin,
@@ -56,6 +61,12 @@ import {
   routeCompanyEmail,
   selectDepartmentRecipients,
 } from '../utils/companyRouting';
+import {
+  computeRecipientDashboardStats,
+  findRecipientConflicts,
+  selectRoutedWhatsAppTargets,
+  type EmployeeRecipientInput,
+} from '../utils/employeeRecipients';
 import { validateRecipientPhone } from '../utils/phone';
 
 interface UseCompanyWorkspaceParams {
@@ -77,9 +88,11 @@ export interface CompanyWorkspaceController {
   rules: CompanyRoutingRule[];
   alerts: CompanyMailAlert[];
   invitations: CompanyInvitation[];
+  whatsappRecipients: EmployeeWhatsAppRecipient[];
   notificationLogs: CompanyNotificationLog[];
   pendingInvites: CompanyInvitation[];
   kpis: CompanyDashboardKPIs;
+  recipientStats: EmployeeRecipientDashboardStats;
   myPendingAckCount: number;
   gmailBackendStatus: BackendCompanyGmailStatus | null;
   connectingGmail: boolean;
@@ -118,6 +131,9 @@ export interface CompanyWorkspaceController {
   saveOwnPreferences: (
     prefs: Pick<CompanyMember, 'displayName' | 'whatsappPhone' | 'notifyInApp' | 'notifyWhatsApp' | 'notifyEmail'>
   ) => Promise<void>;
+  saveWhatsAppRecipient: (input: EmployeeRecipientInput, recipientId?: string) => Promise<void>;
+  toggleWhatsAppRecipientStatus: (recipient: EmployeeWhatsAppRecipient) => Promise<void>;
+  deleteWhatsAppRecipient: (recipientId: string) => Promise<void>;
 }
 
 const EMPTY_KPIS: CompanyDashboardKPIs = {
@@ -147,6 +163,7 @@ export function useCompanyWorkspace({
   const [rules, setRules] = useState<CompanyRoutingRule[]>([]);
   const [alerts, setAlerts] = useState<CompanyMailAlert[]>([]);
   const [invitations, setInvitations] = useState<CompanyInvitation[]>([]);
+  const [whatsappRecipients, setWhatsappRecipients] = useState<EmployeeWhatsAppRecipient[]>([]);
   const [notificationLogs, setNotificationLogs] = useState<CompanyNotificationLog[]>([]);
   const [realtimeError, setRealtimeError] = useState<string | null>(null);
 
@@ -213,6 +230,7 @@ export function useCompanyWorkspace({
       setRules([]);
       setAlerts([]);
       setInvitations([]);
+      setWhatsappRecipients([]);
       setNotificationLogs([]);
       setRealtimeError(null);
       return;
@@ -234,8 +252,10 @@ export function useCompanyWorkspace({
 
     if (isCompanyAdmin) {
       unsubs.push(subscribeCompanyInvitations(activeCompanyId, setInvitations, onErr));
+      unsubs.push(subscribeEmployeeWhatsAppRecipients(activeCompanyId, setWhatsappRecipients, onErr));
     } else {
       setInvitations([]);
+      setWhatsappRecipients([]);
     }
 
     return () => {
@@ -264,6 +284,11 @@ export function useCompanyWorkspace({
   const kpis = useMemo(
     () => (uid && activeCompanyId ? computeCompanyDashboardKPIs(alerts, departments, uid) : EMPTY_KPIS),
     [activeCompanyId, alerts, departments, uid]
+  );
+
+  const recipientStats = useMemo(
+    () => computeRecipientDashboardStats(whatsappRecipients, departments, notificationLogs, members.length),
+    [departments, members.length, notificationLogs, whatsappRecipients]
   );
 
   const myPendingAckCount = useMemo(
@@ -324,20 +349,20 @@ export function useCompanyWorkspace({
       let waStatus: CompanyDeliveryStatus = 'skipped';
       let emailStatus: CompanyDeliveryStatus = 'skipped';
 
-      const waRecipients = selectDepartmentRecipients(alert, members, 'whatsapp');
-      if (targetCompany.whatsappNotificationsEnabled && waRecipients.length > 0) {
+      const waTargets = selectRoutedWhatsAppTargets(alert, whatsappRecipients, members);
+      if (targetCompany.whatsappNotificationsEnabled && waTargets.length > 0) {
         if (!canUseWhatsApp) {
           waStatus = 'failed';
         } else {
           let sentCount = 0;
           let failCount = 0;
-          for (const member of waRecipients) {
+          for (const target of waTargets) {
             const alreadySent =
               !forceRetry &&
               notificationLogs.some(
                 (l) =>
                   l.alertId === alert.alertId &&
-                  l.userId === member.userId &&
+                  l.userId === target.recipientKey &&
                   l.channel === 'whatsapp' &&
                   l.status === 'sent'
               );
@@ -357,7 +382,7 @@ export function useCompanyWorkspace({
 
             try {
               const res = await sendWhatsAppMessageApi(idToken, {
-                recipientPhone: member.whatsappPhone,
+                recipientPhone: target.whatsappPhone,
                 message: text,
               });
               const status: CompanyDeliveryStatus = res.confirmed ? 'sent' : 'failed';
@@ -366,10 +391,10 @@ export function useCompanyWorkspace({
               await saveCompanyNotificationLog(targetCompany.companyId, {
                 alertId: alert.alertId,
                 gmailMessageId: alert.gmailMessageId,
-                userId: member.userId,
-                userName: member.displayName,
+                userId: target.recipientKey,
+                userName: target.displayName,
                 channel: 'whatsapp',
-                recipient: member.whatsappPhone,
+                recipient: target.whatsappPhone,
                 status,
                 attempts: forceRetry ? 2 : 1,
                 errorDetails: res.error || '',
@@ -380,10 +405,10 @@ export function useCompanyWorkspace({
               await saveCompanyNotificationLog(targetCompany.companyId, {
                 alertId: alert.alertId,
                 gmailMessageId: alert.gmailMessageId,
-                userId: member.userId,
-                userName: member.displayName,
+                userId: target.recipientKey,
+                userName: target.displayName,
                 channel: 'whatsapp',
-                recipient: member.whatsappPhone,
+                recipient: target.whatsappPhone,
                 status: 'failed',
                 attempts: forceRetry ? 2 : 1,
                 errorDetails: err instanceof Error ? err.message : 'WhatsApp delivery error',
@@ -470,6 +495,7 @@ export function useCompanyWorkspace({
       members,
       notificationLogs,
       requireIdToken,
+      whatsappRecipients,
       whatsappState?.hasPersistedSession,
       whatsappState?.status,
     ]
@@ -821,6 +847,90 @@ export function useCompanyWorkspace({
     [company, showToast, uid]
   );
 
+  const saveWhatsAppRecipient = useCallback(
+    async (input: EmployeeRecipientInput, recipientId?: string) => {
+      if (!company || !uid || !isCompanyAdmin) {
+        throw new Error('Only authorized Admins can manage employee WhatsApp recipients.');
+      }
+      const conflicts = findRecipientConflicts(
+        whatsappRecipients,
+        { employeeId: input.employeeId, whatsappPhone: input.whatsappPhone, status: input.status },
+        recipientId
+      );
+      if (conflicts.duplicateEmployeeId) {
+        const msg = `Employee ID "${conflicts.duplicateEmployeeId.employeeId}" is already assigned to ${conflicts.duplicateEmployeeId.fullName}.`;
+        showToast('error', msg);
+        throw new Error(msg);
+      }
+      if (conflicts.duplicatePhone) {
+        const msg = `This WhatsApp number is already assigned to active employee ${conflicts.duplicatePhone.fullName} (${conflicts.duplicatePhone.employeeId}).`;
+        showToast('error', msg);
+        throw new Error(msg);
+      }
+      await saveEmployeeWhatsAppRecipient(company.companyId, uid, input, recipientId);
+      showToast('success', recipientId ? 'Employee recipient updated.' : 'Employee recipient added.');
+    },
+    [company, isCompanyAdmin, showToast, uid, whatsappRecipients]
+  );
+
+  const toggleWhatsAppRecipientStatus = useCallback(
+    async (recipient: EmployeeWhatsAppRecipient) => {
+      if (!company || !uid || !isCompanyAdmin) return;
+      const nextStatus = recipient.status === 'active' ? 'inactive' : 'active';
+      if (nextStatus === 'active') {
+        const conflicts = findRecipientConflicts(
+          whatsappRecipients,
+          {
+            employeeId: recipient.employeeId,
+            whatsappPhone: recipient.whatsappPhone,
+            status: 'active',
+          },
+          recipient.recipientId
+        );
+        if (conflicts.duplicatePhone) {
+          showToast(
+            'error',
+            `Cannot activate: WhatsApp number is already used by active employee ${conflicts.duplicatePhone.fullName}.`
+          );
+          return;
+        }
+      }
+      await saveEmployeeWhatsAppRecipient(
+        company.companyId,
+        uid,
+        {
+          employeeId: recipient.employeeId,
+          fullName: recipient.fullName,
+          whatsappPhone: recipient.whatsappPhone,
+          position: recipient.position,
+          departmentId: recipient.departmentId,
+          departmentName: recipient.departmentName,
+          role: recipient.role,
+          status: nextStatus,
+          notifyWhatsApp: recipient.notifyWhatsApp,
+          linkedUserId: recipient.linkedUserId,
+        },
+        recipient.recipientId
+      );
+      showToast(
+        'info',
+        nextStatus === 'active'
+          ? `${recipient.fullName} reactivated for WhatsApp alerts.`
+          : `${recipient.fullName} deactivated from WhatsApp alerts.`
+      );
+    },
+    [company, isCompanyAdmin, showToast, uid, whatsappRecipients]
+  );
+
+  const deleteWhatsAppRecipient = useCallback(
+    async (recipientId: string) => {
+      if (!company || !isCompanyAdmin) return;
+      await deleteEmployeeWhatsAppRecipient(company.companyId, recipientId);
+      showToast('info', 'Employee recipient deleted.');
+    },
+    [company, isCompanyAdmin, showToast]
+  );
+
   return {
     loading,
     activeCompanyId,
@@ -832,9 +942,11 @@ export function useCompanyWorkspace({
     rules,
     alerts,
     invitations,
+    whatsappRecipients,
     notificationLogs,
     pendingInvites,
     kpis,
+    recipientStats,
     myPendingAckCount,
     gmailBackendStatus,
     connectingGmail,
@@ -862,5 +974,8 @@ export function useCompanyWorkspace({
     revokeInvitation,
     updateMemberAdmin,
     saveOwnPreferences,
+    saveWhatsAppRecipient,
+    toggleWhatsAppRecipientStatus,
+    deleteWhatsAppRecipient,
   };
 }

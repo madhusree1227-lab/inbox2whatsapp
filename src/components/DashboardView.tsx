@@ -39,6 +39,7 @@ import type {
   CompanyEmailFilterState,
   CompanyMailAlert,
   CompanyWorkspace,
+  EmployeeRecipientDashboardStats,
 } from '../types/company';
 import { validateRecipientPhone } from '../utils/phone';
 
@@ -52,6 +53,7 @@ export interface DashboardCompanyContext {
   syncingGmail: boolean;
   currentUserId: string;
   memberCount: number;
+  recipientStats?: EmployeeRecipientDashboardStats;
   onConnectSharedGmail: () => void;
   onSyncSharedGmail: () => void;
   onOpenAlert: (alert: CompanyMailAlert) => void;
@@ -485,6 +487,70 @@ export function DashboardView({
             </div>
           ))}
         </div>
+      )}
+
+      {/* Employee & WhatsApp Delivery Overview (company workspace) */}
+      {companyActive && companyContext && companyContext.recipientStats && (
+        <section className="bg-white border border-[#E4E1EE] rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-[#0F172A]">Employees &amp; WhatsApp Delivery</h2>
+              <p className="text-xs text-[#64748B]">
+                {companyContext.isCompanyAdmin
+                  ? 'Registered employee recipients routed through the QR-connected WhatsApp account.'
+                  : 'Organization department count and your WhatsApp alert delivery status.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('team')}
+              className="text-xs font-medium text-[#6D28D9] hover:underline whitespace-nowrap"
+            >
+              {companyContext.isCompanyAdmin ? 'Manage recipients' : 'Open Team Management'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
+            <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+              <p className="text-xs text-[#64748B]">Total Employees</p>
+              <p className="text-xl font-bold text-[#0F172A] tabular-nums mt-1">
+                {companyContext.recipientStats.totalEmployees}
+              </p>
+            </div>
+            <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+              <p className="text-xs text-[#64748B]">Active Recipients</p>
+              <p className="text-xl font-bold text-[#15803D] tabular-nums mt-1">
+                {companyContext.recipientStats.activeRecipients}
+              </p>
+            </div>
+            <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+              <p className="text-xs text-[#64748B]">Inactive Recipients</p>
+              <p className="text-xl font-bold text-[#64748B] tabular-nums mt-1">
+                {companyContext.recipientStats.inactiveRecipients}
+              </p>
+            </div>
+            <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+              <p className="text-xs text-[#64748B]">Total Departments</p>
+              <p className="text-xl font-bold text-[#6D28D9] tabular-nums mt-1">
+                {companyContext.recipientStats.totalDepartments}
+              </p>
+            </div>
+            <div className="col-span-2 md:col-span-2 xl:col-span-1 border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+              <p className="text-xs text-[#64748B]">WhatsApp Delivery</p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs tabular-nums">
+                <span className="font-semibold text-[#15803D]">
+                  {companyContext.recipientStats.whatsappSent} Sent
+                </span>
+                <span className="font-semibold text-[#DC2626]">
+                  {companyContext.recipientStats.whatsappFailed} Failed
+                </span>
+                <span className="font-medium text-[#64748B]">
+                  {companyContext.recipientStats.whatsappSkipped} Skipped
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* Department Breakdown (when active) OR Classification Breakdown + Quick Actions */}

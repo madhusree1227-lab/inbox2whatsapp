@@ -622,6 +622,7 @@ service cloud.firestore {
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && data.role in ['company_admin', 'team_leader', 'team_member']
         && data.departmentIds is list && data.departmentIds.size() <= 10 && (data.departmentIds.size() == 0 || isNonEmptyString(data.departmentIds[0], 128))
+        && (!('whatsappPhone' in data) || (data.whatsappPhone is string && data.whatsappPhone.size() <= 32))
         && data.status in ['pending', 'accepted', 'revoked', 'expired']
         && isValidId(data.invitedByUid)
         && (!('invitedByName' in data) || isBoundedString(data.invitedByName, 120))
@@ -674,6 +675,9 @@ service cloud.firestore {
         && isNonEmptyString(data.userName, 120)
         && (!('userEmail' in data) || isBoundedString(data.userEmail, 254))
         && (!('departmentId' in data) || isBoundedString(data.departmentId, 128))
+        && (!('gmailMessageId' in data) || isBoundedString(data.gmailMessageId, 128))
+        && (!('whatsappDeliveryStatus' in data) || data.whatsappDeliveryStatus in ['queued', 'sent', 'delivered', 'read', 'failed', 'skipped', 'unconfigured'])
+        && (!('status' in data) || data.status == 'acknowledged')
         && (!('note' in data) || isBoundedString(data.note, 240))
         && data.acknowledgedAt is timestamp;
     }
@@ -691,6 +695,26 @@ service cloud.firestore {
         && data.attempts is number && data.attempts >= 0 && data.attempts <= 20
         && (!('errorDetails' in data) || isBoundedString(data.errorDetails, 500))
         && (!('sentAt' in data) || isBoundedString(data.sentAt, 64))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWhatsAppRecipient(data, companyId, recipientId) {
+      return data.recipientId == recipientId
+        && data.companyId == companyId
+        && data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 40
+        && data.employeeId.matches('^[a-zA-Z0-9_-]+$')
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.whatsappPhone is string && data.whatsappPhone.size() >= 7 && data.whatsappPhone.size() <= 32
+        && data.whatsappPhone.matches('^[0-9]{7,15}$')
+        && data.position is string && data.position.size() >= 2 && data.position.size() <= 100
+        && isNonEmptyString(data.departmentId, 128)
+        && isNonEmptyString(data.departmentName, 80)
+        && data.role in ['company_admin', 'team_leader', 'team_member']
+        && data.status in ['active', 'inactive']
+        && data.notifyWhatsApp is bool
+        && (!('linkedUserId' in data) || isBoundedString(data.linkedUserId, 128))
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -738,7 +762,7 @@ service cloud.firestore {
         && incoming().invitedByUid == request.auth.uid
         && incoming().status == 'pending'
         && incoming().keys().hasAll(['inviteId', 'companyId', 'companyName', 'email', 'role', 'departmentIds', 'status', 'invitedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['inviteId', 'companyId', 'companyName', 'email', 'role', 'departmentIds', 'status', 'invitedByUid', 'invitedByName', 'expiresAt', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['inviteId', 'companyId', 'companyName', 'email', 'role', 'departmentIds', 'whatsappPhone', 'status', 'invitedByUid', 'invitedByName', 'expiresAt', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && isValidCompanyInvitation(incoming(), inviteId);
@@ -1005,7 +1029,7 @@ service cloud.firestore {
             && isActiveCompanyMember(companyId)
             && request.auth.uid == ackUserId
             && incoming().keys().hasAll(['userId', 'companyId', 'alertId', 'userName', 'acknowledgedAt'])
-            && incoming().keys().hasOnly(['userId', 'companyId', 'alertId', 'userName', 'userEmail', 'departmentId', 'note', 'acknowledgedAt'])
+            && incoming().keys().hasOnly(['userId', 'companyId', 'alertId', 'userName', 'userEmail', 'departmentId', 'gmailMessageId', 'whatsappDeliveryStatus', 'status', 'note', 'acknowledgedAt'])
             && incoming().acknowledgedAt == request.time
             && isValidCompanyAcknowledgement(incoming(), companyId, alertId, ackUserId);
           allow update, delete: if false;
@@ -1042,6 +1066,55 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'attempts', 'errorDetails', 'sentAt', 'updatedAt']);
         allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(logId) && isCompanyAdmin(companyId);
       }
+
+      // 11g. Server-authoritative audit logs (denied to all client SDK reads/writes until Admin SDK is enabled)
+      match /audit_logs/{logId} {
+        allow read, write: if false;
+      }
+
+      // 11h. Admin-only employee WhatsApp recipient directory (private phone numbers protected from non-admins)
+      match /whatsapp_recipients/{recipientId} {
+        allow get: if isValidId(companyId) && isValidId(recipientId) && isCompanyAdmin(companyId);
+        allow list: if isCompanyAdmin(companyId);
+        allow create: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(recipientId)
+          && isCompanyAdmin(companyId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().keys().hasAll([
+            'recipientId', 'companyId', 'employeeId', 'fullName', 'whatsappPhone',
+            'position', 'departmentId', 'departmentName', 'role', 'status',
+            'notifyWhatsApp', 'createdByUid', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'recipientId', 'companyId', 'employeeId', 'fullName', 'whatsappPhone',
+            'position', 'departmentId', 'departmentName', 'role', 'status',
+            'notifyWhatsApp', 'linkedUserId', 'createdByUid', 'createdAt', 'updatedAt'
+          ])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isValidWhatsAppRecipient(incoming(), companyId, recipientId);
+        allow update: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(recipientId)
+          && isCompanyAdmin(companyId)
+          && incoming().recipientId == existing().recipientId
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isValidWhatsAppRecipient(incoming(), companyId, recipientId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'employeeId', 'fullName', 'whatsappPhone', 'position', 'departmentId',
+            'departmentName', 'role', 'status', 'notifyWhatsApp', 'linkedUserId', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(recipientId) && isCompanyAdmin(companyId);
+      }
+    }
+
+    // 12. Server-only Meta webhook message index (denied to all client SDK reads/writes)
+    match /whatsapp_message_index/{wamid} {
+      allow read, write: if false;
     }
   }
 }

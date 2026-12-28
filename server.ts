@@ -45,6 +45,13 @@ import {
   isCompanyEmailNotifierConfigured,
   sendCompanyEmailAlert,
 } from './server/companyEmailNotifier';
+import {
+  createMetaWhatsAppRouter,
+  isLegacyWhatsAppFallbackEnabled,
+  type RawBodyRequest,
+} from './server/metaWhatsAppRoutes';
+import { getMetaWhatsAppConfigSummary } from './server/metaWhatsAppClient';
+import { PERSISTENCE_MODE } from './server/tempDevStateStore';
 
 const app = express();
 const PORT = Number(process.env.PORT || process.env.APP_PORT || 3000);
@@ -53,7 +60,18 @@ const isProduction = process.env.NODE_ENV === 'production';
 // Trust reverse proxy headers in Cloud Run / AI Studio preview / Railway environments
 app.set('trust proxy', 1);
 
-app.use(express.json({ limit: '512kb' }));
+app.use(
+  express.json({
+    limit: '512kb',
+    verify: (req: Request, _res: Response, buf: Buffer) => {
+      // Preserve exact raw bytes exclusively for Meta webhook HMAC-SHA256 verification
+      const url = req.originalUrl || req.url || '';
+      if (url.startsWith('/api/webhooks/meta-whatsapp')) {
+        (req as RawBodyRequest).rawBody = Buffer.from(buf);
+      }
+    },
+  })
+);
 
 // Minimal safe headers compatible with iframe preview
 app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -120,15 +138,29 @@ async function maybeMigrateLegacyWhatsApp(req: AuthenticatedRequest): Promise<vo
 // --- Public Health Endpoints ---
 app.get('/api/health', (_req: Request, res: Response) => {
   const wa = getWhatsAppConfig();
+  const metaEnabled = String(process.env.META_WHATSAPP_ENABLED || '').trim().toLowerCase() === 'true';
   res.json({
     ok: true,
     aiConfigured: isGeminiConfigured(),
+    whatsappProvider: 'whatsapp_web_js',
+    metaWhatsAppEnabled: metaEnabled,
     whatsappMode: wa.mode,
     whatsappConfigured: wa.configured,
     pushConfigured: isPushConfigured(),
     timestamp: new Date().toISOString(),
   });
 });
+
+// Meta Cloud API routes stay disabled by default; active delivery uses the existing QR-connected whatsapp-web.js worker.
+if (String(process.env.META_WHATSAPP_ENABLED || '').trim().toLowerCase() === 'true') {
+  app.use(
+    '/api',
+    createMetaWhatsAppRouter({
+      verifyAuth: verifyFirebaseAuth,
+      rateLimiter: whatsappUserLimiter,
+    })
+  );
+}
 
 // Deploy healthcheck: passes only when the web app and, if configured, the WhatsApp worker answer.
 app.get('/health', async (_req: Request, res: Response) => {
@@ -344,7 +376,7 @@ app.post(
   }
 );
 
-// --- Personal WhatsApp Web APIs (strictly scoped by req.authUser.uid) ---
+// --- Personal & Organization QR-based WhatsApp Web APIs (strictly scoped by req.authUser.uid) ---
 app.post(
   '/api/whatsapp/connect',
   verifyFirebaseAuth,
