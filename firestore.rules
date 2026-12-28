@@ -50,7 +50,7 @@ service cloud.firestore {
       return data.userId == request.auth.uid
         && isValidId(data.userId)
         && isNonEmptyString(data.name, 120)
-        && isNonEmptyString(data.email, 254)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && (!('photoUrl' in data) || isBoundedString(data.photoUrl, 1000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -90,7 +90,7 @@ service cloud.firestore {
         && (!('deadline' in data) || isBoundedString(data.deadline, 160))
         && data.isSpam is bool
         && (!('spamScore' in data) || (data.spamScore is number && data.spamScore >= 0 && data.spamScore <= 100))
-        && (!('spamSignals' in data) || (data.spamSignals is list && data.spamSignals.size() <= 15 && (data.spamSignals.size() == 0 || data.spamSignals[0] is string)))
+        && (!('spamSignals' in data) || (data.spamSignals is list && data.spamSignals.size() <= 15 && (data.spamSignals.size() == 0 || isBoundedString(data.spamSignals[0], 220))))
         && (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20 && (data.attachments.size() == 0 || data.attachments[0] is map)))
         && data.aiStatus in ['analyzed', 'pending', 'error']
         && (!('processedAt' in data) || isBoundedString(data.processedAt, 64))
@@ -132,22 +132,68 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidUserSettings(data) {
-      return data.userId == request.auth.uid
-        && isValidId(data.userId)
-        && data.notificationPreferences is map
-        && data.notificationPreferences.keys().hasOnly([
+    function isValidNotificationPreferences(np) {
+      return np is map
+        && np.keys().hasAll([
           'criticalAlerts', 'importantAlerts', 'normalAlerts', 'promotionsAlerts',
           'autoSend', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'recipientPhone',
           'pushEnabled', 'soundEnabled', 'soundPreset', 'criticalSoundPreset'
         ])
-        && data.syncPreferences is map
-        && data.syncPreferences.keys().hasOnly(['autoSyncEnabled', 'intervalMinutes', 'maxEmailsPerSync'])
-        && data.aiPreferences is map
-        && data.aiPreferences.keys().hasOnly(['enabled', 'importanceThreshold', 'spamDetectionEnabled', 'summaryLength'])
-        && data.privacyPreferences is map
-        && data.privacyPreferences.keys().hasOnly(['storeFullBody', 'redactSensitivePreview'])
-        && (!('correctionHints' in data) || (data.correctionHints is list && data.correctionHints.size() <= 30 && (data.correctionHints.size() == 0 || data.correctionHints[0] is string)))
+        && np.keys().hasOnly([
+          'criticalAlerts', 'importantAlerts', 'normalAlerts', 'promotionsAlerts',
+          'autoSend', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'recipientPhone',
+          'pushEnabled', 'soundEnabled', 'soundPreset', 'criticalSoundPreset'
+        ])
+        && np.criticalAlerts is bool
+        && np.importantAlerts is bool
+        && np.normalAlerts is bool
+        && np.promotionsAlerts is bool
+        && np.autoSend is bool
+        && np.quietHoursEnabled is bool
+        && np.quietHoursStart is string && np.quietHoursStart.size() == 5 && np.quietHoursStart.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && np.quietHoursEnd is string && np.quietHoursEnd.size() == 5 && np.quietHoursEnd.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && np.recipientPhone is string && np.recipientPhone.size() <= 32 && np.recipientPhone.matches('^$|^[0-9+\\-().\\s]{7,32}$')
+        && np.pushEnabled is bool
+        && np.soundEnabled is bool
+        && np.soundPreset is string && np.soundPreset.size() <= 16 && np.soundPreset in ['chime', 'bell', 'pulse', 'soft']
+        && np.criticalSoundPreset is string && np.criticalSoundPreset.size() <= 24 && np.criticalSoundPreset in ['urgent', 'double_chime', 'bell', 'alarm'];
+    }
+
+    function isValidSyncPreferences(sp) {
+      return sp is map
+        && sp.keys().hasAll(['autoSyncEnabled', 'intervalMinutes', 'maxEmailsPerSync'])
+        && sp.keys().hasOnly(['autoSyncEnabled', 'intervalMinutes', 'maxEmailsPerSync'])
+        && sp.autoSyncEnabled is bool
+        && sp.intervalMinutes is number && sp.intervalMinutes >= 1 && sp.intervalMinutes <= 60
+        && sp.maxEmailsPerSync is number && sp.maxEmailsPerSync >= 5 && sp.maxEmailsPerSync <= 50;
+    }
+
+    function isValidAiPreferences(ap) {
+      return ap is map
+        && ap.keys().hasAll(['enabled', 'importanceThreshold', 'spamDetectionEnabled', 'summaryLength'])
+        && ap.keys().hasOnly(['enabled', 'importanceThreshold', 'spamDetectionEnabled', 'summaryLength'])
+        && ap.enabled is bool
+        && ap.importanceThreshold is number && ap.importanceThreshold >= 0 && ap.importanceThreshold <= 100
+        && ap.spamDetectionEnabled is bool
+        && ap.summaryLength is string && ap.summaryLength.size() <= 16 && ap.summaryLength in ['short', 'medium', 'detailed'];
+    }
+
+    function isValidPrivacyPreferences(pp) {
+      return pp is map
+        && pp.keys().hasAll(['storeFullBody', 'redactSensitivePreview'])
+        && pp.keys().hasOnly(['storeFullBody', 'redactSensitivePreview'])
+        && pp.storeFullBody is bool
+        && pp.redactSensitivePreview is bool;
+    }
+
+    function isValidUserSettings(data) {
+      return data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && isValidNotificationPreferences(data.notificationPreferences)
+        && isValidSyncPreferences(data.syncPreferences)
+        && isValidAiPreferences(data.aiPreferences)
+        && isValidPrivacyPreferences(data.privacyPreferences)
+        && (!('correctionHints' in data) || (data.correctionHints is list && data.correctionHints.size() <= 30 && (data.correctionHints.size() == 0 || isNonEmptyString(data.correctionHints[0], 240))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -239,7 +285,10 @@ service cloud.firestore {
             'classification', 'isSpam', 'userCorrected', 'importanceScore', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(emailId) && existing().userId == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(emailId) && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(emailId))
+      );
     }
 
     // 4. WhatsApp session status metadata (never holds session keys)
@@ -295,7 +344,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && existing().status != 'sent'
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'permanentFailure', 'attempts', 'errorDetails', 'sentAt', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(notificationId) && existing().userId == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(notificationId))
+      );
     }
 
     // 6. User settings
@@ -339,16 +391,34 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPushEndpoint(endpoint) {
+      return endpoint is string
+        && endpoint.size() >= 12
+        && endpoint.size() <= 2048
+        && endpoint.matches('^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(:[0-9]{1,5})?(/[!-~]*)?$')
+        && !endpoint.matches('^https://([^/]+\\.)?(localhost|local|internal)(:[0-9]+)?(/.*)?$');
+    }
+
     function isValidPushSubscription(data) {
       return data.userId == request.auth.uid
         && isValidId(data.userId)
         && isValidId(data.subscriptionId)
-        && isNonEmptyString(data.endpoint, 2048)
+        && isValidPushEndpoint(data.endpoint)
         && data.keys is map
+        && data.keys.keys().hasAll(['p256dh', 'auth'])
         && data.keys.keys().hasOnly(['p256dh', 'auth'])
-        && isNonEmptyString(data.keys.p256dh, 256)
-        && isNonEmptyString(data.keys.auth, 128)
-        && isBoundedString(data.platform, 64)
+        && data.keys.p256dh is string
+        && data.keys.p256dh.size() >= 16
+        && data.keys.p256dh.size() <= 256
+        && data.keys.p256dh.matches('^[A-Za-z0-9+/_=-]+$')
+        && data.keys.auth is string
+        && data.keys.auth.size() >= 8
+        && data.keys.auth.size() <= 128
+        && data.keys.auth.matches('^[A-Za-z0-9+/_=-]+$')
+        && data.platform is string
+        && data.platform.size() >= 1
+        && data.platform.size() <= 64
+        && data.platform in ['desktop-web', 'android-web', 'ios-pwa', 'web']
         && data.active is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -389,7 +459,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'pushStatus', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(alertId) && existing().userId == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(alertId) && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(alertId))
+      );
     }
 
     // 8. Web Push subscriptions (strictly owner-scoped; never shared across accounts)
@@ -417,7 +490,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['endpoint', 'keys', 'platform', 'active', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(subscriptionId) && existing().userId == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(subscriptionId) && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        (resource == null && isOwnedPrefixedId(subscriptionId))
+      );
     }
   }
 }
