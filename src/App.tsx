@@ -12,6 +12,7 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  Building2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
@@ -125,6 +126,7 @@ import { NotificationsView } from './components/NotificationsView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { SettingsView, type WhatsAppTestResult } from './components/SettingsView';
 import { PrivacyPolicyView } from './components/PrivacyPolicyView';
+import { CompanyEditionView } from './components/company/CompanyEditionView';
 import { isPrivacyRoute } from './utils/routes';
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard }> = [
@@ -134,6 +136,7 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutDashboar
   { id: 'spam', label: 'Spam Detection', icon: ShieldAlert },
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  { id: 'company', label: 'Company Edition', icon: Building2 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -2263,6 +2266,17 @@ export default function App() {
 
             {activeView === 'analytics' && (
               <AnalyticsView emails={emails} notifications={notifications} />
+            )}
+
+            {activeView === 'company' && (
+              <CompanyEditionView
+                user={user}
+                requireIdToken={requireIdToken}
+                whatsappState={whatsappState}
+                health={health}
+                showToast={showToast}
+                onNavigateSettings={() => navigate('settings')}
+              />
             )}
 
             {activeView === 'settings' && (

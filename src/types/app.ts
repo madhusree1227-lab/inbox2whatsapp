@@ -29,6 +29,7 @@ export type CriticalSoundPreset = 'urgent' | 'double_chime' | 'bell' | 'alarm';
 
 export type AppView =
   | 'dashboard'
+  | 'company'
   | 'inbox'
   | 'important'
   | 'spam'

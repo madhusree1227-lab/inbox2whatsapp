@@ -194,6 +194,180 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["subscriptionId", "userId", "endpoint", "keys", "platform", "active", "createdAt", "updatedAt"]
+    },
+    "CompanyWorkspace": {
+      "title": "Company Workspace",
+      "description": "Company Edition workspace configuration, non-secret shared Gmail status, and company-wide alert rules.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "defaultDepartmentId": { "type": "string", "maxLength": 128 },
+        "gmailMeta": { "type": "object" },
+        "alertRules": { "type": "object" },
+        "emailNotificationsEnabled": { "type": "boolean" },
+        "whatsappNotificationsEnabled": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "name", "defaultDepartmentId", "gmailMeta", "emailNotificationsEnabled", "whatsappNotificationsEnabled", "createdBy", "createdAt", "updatedAt"]
+    },
+    "CompanyMember": {
+      "title": "Company Member",
+      "description": "Team member profile, role, assigned departments, status, and individual notification preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["company_admin", "team_leader", "team_member"] },
+        "departmentIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "whatsappPhone": { "type": "string", "maxLength": 32 },
+        "notifyInApp": { "type": "boolean" },
+        "notifyWhatsApp": { "type": "boolean" },
+        "notifyEmail": { "type": "boolean" },
+        "acceptedInviteId": { "type": "string", "maxLength": 128 },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "companyId", "email", "displayName", "role", "departmentIds", "status", "notifyInApp", "notifyWhatsApp", "notifyEmail", "joinedAt", "updatedAt"]
+    },
+    "UserCompanyMembership": {
+      "title": "User Company Membership Index",
+      "description": "Owner-scoped index mapping each user UID to the company workspaces they belong to.",
+      "type": "object",
+      "properties": {
+        "indexId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["company_admin", "team_leader", "team_member"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["indexId", "userId", "companyId", "companyName", "role", "status", "updatedAt"]
+    },
+    "CompanyDepartment": {
+      "title": "Company Department",
+      "description": "Department used for routing shared company Gmail alerts (e.g., HR, Sales, Support, Accounts).",
+      "type": "object",
+      "properties": {
+        "deptId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "leaderUserIds": { "type": "array" },
+        "isDefault": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deptId", "companyId", "name", "isDefault", "active", "createdAt", "updatedAt"]
+    },
+    "CompanyRoutingRule": {
+      "title": "Company Routing Rule",
+      "description": "Department assignment rule matching sender email, domain, keywords, and priority.",
+      "type": "object",
+      "properties": {
+        "ruleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "departmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "priorityOrder": { "type": "number" },
+        "matchSenderEmails": { "type": "array" },
+        "matchDomains": { "type": "array" },
+        "matchKeywords": { "type": "array" },
+        "matchPriorities": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ruleId", "companyId", "name", "departmentId", "priorityOrder", "active", "createdAt", "updatedAt"]
+    },
+    "CompanyInvitation": {
+      "title": "Company Invitation",
+      "description": "Email-addressed invitation to join a company workspace with an assigned role and departments.",
+      "type": "object",
+      "properties": {
+        "inviteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "role": { "type": "string", "enum": ["company_admin", "team_leader", "team_member"] },
+        "departmentIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked", "expired"] },
+        "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "invitedByName": { "type": "string", "maxLength": 120 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteId", "companyId", "companyName", "email", "role", "departmentIds", "status", "invitedByUid", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "CompanyMailAlert": {
+      "title": "Company Mail Alert",
+      "description": "Shared company email alert routed to a single department, deduplicated by Gmail message ID.",
+      "type": "object",
+      "properties": {
+        "alertId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gmailMessageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sender": { "type": "string", "maxLength": 200 },
+        "senderEmail": { "type": "string", "maxLength": 254 },
+        "subject": { "type": "string", "maxLength": 500 },
+        "receivedAt": { "type": "string", "maxLength": 64 },
+        "priority": { "type": "string", "enum": ["CRITICAL", "IMPORTANT", "NORMAL", "PROMOTIONS", "SPAM"] },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "departmentName": { "type": "string", "maxLength": 80 },
+        "assignedUserIds": { "type": "array" },
+        "readByUserIds": { "type": "array" },
+        "acknowledgedUserIds": { "type": "array" },
+        "acknowledgedCount": { "type": "number" },
+        "pendingCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["alertId", "companyId", "gmailMessageId", "sender", "senderEmail", "subject", "receivedAt", "priority", "departmentId", "departmentName", "assignedUserIds", "acknowledgedCount", "pendingCount", "createdAt", "updatedAt"]
+    },
+    "CompanyAlertAcknowledgement": {
+      "title": "Company Alert Acknowledgement",
+      "description": "Immutable per-member acknowledgement record created only by explicit button click.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "alertId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "userEmail": { "type": "string", "maxLength": 254 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 240 },
+        "acknowledgedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "companyId", "alertId", "userName", "acknowledgedAt"]
+    },
+    "CompanyNotificationLog": {
+      "title": "Company Notification Log",
+      "description": "Deduplicated per-member channel delivery log for WhatsApp, email, and in-app company alerts.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "alertId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gmailMessageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "channel": { "type": "string", "enum": ["in_app", "whatsapp", "email"] },
+        "recipient": { "type": "string", "maxLength": 254 },
+        "status": { "type": "string", "enum": ["queued", "sent", "failed", "skipped", "unconfigured"] },
+        "attempts": { "type": "number" },
+        "errorDetails": { "type": "string", "maxLength": 500 },
+        "sentAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "companyId", "alertId", "gmailMessageId", "userId", "channel", "status", "attempts", "updatedAt"]
     }
   },
   "firestore": {
@@ -228,6 +402,42 @@
     "/push_subscriptions/{subscriptionId}": {
       "schema": { "$ref": "#/entities/PushSubscription" },
       "description": "Owner-scoped Web Push API subscriptions for background desktop and mobile alerts."
+    },
+    "/user_company_memberships/{indexId}": {
+      "schema": { "$ref": "#/entities/UserCompanyMembership" },
+      "description": "Owner-scoped lookup index of companies a user belongs to."
+    },
+    "/company_invitations/{inviteId}": {
+      "schema": { "$ref": "#/entities/CompanyInvitation" },
+      "description": "Pending and historical invitations to join a company workspace."
+    },
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/CompanyWorkspace" },
+      "description": "Company Edition workspace configuration and shared Gmail status metadata."
+    },
+    "/companies/{companyId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/CompanyMember" },
+      "description": "Team members with role, assigned departments, status, and alert preferences."
+    },
+    "/companies/{companyId}/departments/{deptId}": {
+      "schema": { "$ref": "#/entities/CompanyDepartment" },
+      "description": "Company departments used for routing email alerts."
+    },
+    "/companies/{companyId}/routing_rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/CompanyRoutingRule" },
+      "description": "Department-based email routing rules."
+    },
+    "/companies/{companyId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/CompanyMailAlert" },
+      "description": "Shared company email alerts routed to one department and deduplicated by Gmail message ID."
+    },
+    "/companies/{companyId}/alerts/{alertId}/acknowledgements/{ackUserId}": {
+      "schema": { "$ref": "#/entities/CompanyAlertAcknowledgement" },
+      "description": "Immutable per-member acknowledgement audit records."
+    },
+    "/companies/{companyId}/notification_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CompanyNotificationLog" },
+      "description": "Deduplicated per-member delivery history for company alerts."
     }
   }
 }

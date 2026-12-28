@@ -1,0 +1,208 @@
+import type {
+  AlertRulesPreferences,
+  EmailAttachmentMeta,
+  EmailClassification,
+  EmailUrgency,
+} from './app';
+
+export type CompanyRole = 'company_admin' | 'team_leader' | 'team_member';
+
+export type CompanyMemberStatus = 'active' | 'inactive';
+
+export type CompanyInvitationStatus = 'pending' | 'accepted' | 'revoked' | 'expired';
+
+export type CompanyGmailConnectionStatus =
+  | 'connected'
+  | 'disconnected'
+  | 'expired'
+  | 'error';
+
+export type CompanyNotificationChannel = 'in_app' | 'whatsapp' | 'email';
+
+export type CompanyDeliveryStatus = 'queued' | 'sent' | 'failed' | 'skipped' | 'unconfigured';
+
+export interface CompanyGmailMeta {
+  gmailAddress: string;
+  connectionStatus: CompanyGmailConnectionStatus;
+  lastSyncTime: string;
+  historyId: string;
+  lastError: string;
+  connectedByUid: string;
+  connectedByEmail: string;
+}
+
+export interface CompanyWorkspace {
+  companyId: string;
+  name: string;
+  defaultDepartmentId: string;
+  gmailMeta: CompanyGmailMeta;
+  alertRules: AlertRulesPreferences;
+  emailNotificationsEnabled: boolean;
+  whatsappNotificationsEnabled: boolean;
+  createdBy: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CompanyMember {
+  userId: string;
+  companyId: string;
+  email: string;
+  displayName: string;
+  role: CompanyRole;
+  departmentIds: string[];
+  status: CompanyMemberStatus;
+  whatsappPhone: string;
+  notifyInApp: boolean;
+  notifyWhatsApp: boolean;
+  notifyEmail: boolean;
+  joinedAt?: string;
+  updatedAt?: string;
+}
+
+export interface UserCompanyMembershipIndex {
+  indexId: string;
+  userId: string;
+  companyId: string;
+  companyName: string;
+  role: CompanyRole;
+  status: CompanyMemberStatus;
+  updatedAt?: string;
+}
+
+export interface CompanyDepartment {
+  deptId: string;
+  companyId: string;
+  name: string;
+  description: string;
+  leaderUserIds: string[];
+  isDefault: boolean;
+  active: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CompanyRoutingRule {
+  ruleId: string;
+  companyId: string;
+  name: string;
+  departmentId: string;
+  priorityOrder: number;
+  matchSenderEmails: string[];
+  matchDomains: string[];
+  matchKeywords: string[];
+  matchPriorities: Array<'CRITICAL' | 'IMPORTANT' | 'NORMAL'>;
+  active: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CompanyInvitation {
+  inviteId: string;
+  companyId: string;
+  companyName: string;
+  email: string;
+  role: CompanyRole;
+  departmentIds: string[];
+  status: CompanyInvitationStatus;
+  invitedByUid: string;
+  invitedByName: string;
+  expiresAt: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CompanyMailAlert {
+  alertId: string;
+  companyId: string;
+  gmailMessageId: string;
+  threadId: string;
+  sender: string;
+  senderEmail: string;
+  subject: string;
+  bodyPreview: string;
+  bodyText: string;
+  receivedAt: string;
+  priority: EmailClassification;
+  importanceScore: number;
+  urgency: EmailUrgency;
+  aiSummary: string;
+  actionRequired: string;
+  deadline: string;
+  isSpam: boolean;
+  spamScore: number;
+  attachments: EmailAttachmentMeta[];
+  departmentId: string;
+  departmentName: string;
+  matchedRuleId: string;
+  matchedRuleName: string;
+  alertRuleOutcome: 'spam_blocked' | 'muted' | 'boosted' | 'neutral';
+  assignedUserIds: string[];
+  readByUserIds: string[];
+  acknowledgedUserIds: string[];
+  acknowledgedCount: number;
+  pendingCount: number;
+  whatsappDispatchStatus: CompanyDeliveryStatus;
+  emailDispatchStatus: CompanyDeliveryStatus;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CompanyAlertAcknowledgement {
+  userId: string;
+  companyId: string;
+  alertId: string;
+  userName: string;
+  userEmail: string;
+  departmentId: string;
+  note: string;
+  acknowledgedAt: string;
+}
+
+export interface CompanyNotificationLog {
+  logId: string;
+  companyId: string;
+  alertId: string;
+  gmailMessageId: string;
+  userId: string;
+  userName: string;
+  channel: CompanyNotificationChannel;
+  recipient: string;
+  status: CompanyDeliveryStatus;
+  attempts: number;
+  errorDetails: string;
+  sentAt: string;
+  updatedAt?: string;
+}
+
+export interface CompanyDashboardKPIs {
+  totalEmails: number;
+  unreadEmails: number;
+  pendingAcknowledgements: number;
+  acknowledgedEmails: number;
+  urgentEmails: number;
+  departmentCounts: Array<{
+    departmentId: string;
+    departmentName: string;
+    total: number;
+    pending: number;
+    urgent: number;
+  }>;
+}
+
+export interface CompanyEmailFilterState {
+  departmentId: string;
+  priority: 'ALL' | EmailClassification;
+  ackStatus: 'ALL' | 'PENDING' | 'ACKNOWLEDGED' | 'PARTIAL' | 'MY_PENDING';
+  dateRange: 'ALL' | 'TODAY' | '7D' | '30D';
+  searchQuery: string;
+}
+
+export interface BackendCompanyGmailStatus {
+  companyId: string;
+  tokenActive: boolean;
+  gmailAddress: string;
+  expiresAt: string | null;
+  connectedByEmail: string;
+  emailNotificationsConfigured: boolean;
+}

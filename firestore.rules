@@ -506,5 +506,542 @@ service cloud.firestore {
         (resource == null && isOwnedPrefixedId(subscriptionId))
       );
     }
+
+    // =========================================================================
+    // Company Edition RBAC Helpers & Collections
+    // (Platform Super Admin claim stays strictly separate from Company Admin)
+    // =========================================================================
+
+    function memberPath(companyId, uid) {
+      return /databases/$(database)/documents/companies/$(companyId)/members/$(uid);
+    }
+
+    function isActiveCompanyMember(companyId) {
+      return isSignedIn()
+        && isValidId(companyId)
+        && exists(memberPath(companyId, request.auth.uid))
+        && get(memberPath(companyId, request.auth.uid)).data.status == 'active';
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isActiveCompanyMember(companyId)
+        && get(memberPath(companyId, request.auth.uid)).data.role == 'company_admin';
+    }
+
+    function isCompanyLeader(companyId) {
+      return isActiveCompanyMember(companyId)
+        && get(memberPath(companyId, request.auth.uid)).data.role in ['company_admin', 'team_leader'];
+    }
+
+    function isValidCompanyGmailMeta(gm) {
+      return gm is map
+        && gm.keys().hasAll(['gmailAddress', 'connectionStatus', 'lastSyncTime', 'historyId', 'lastError', 'connectedByUid', 'connectedByEmail'])
+        && gm.keys().hasOnly(['gmailAddress', 'connectionStatus', 'lastSyncTime', 'historyId', 'lastError', 'connectedByUid', 'connectedByEmail'])
+        && isBoundedString(gm.gmailAddress, 254)
+        && gm.connectionStatus in ['connected', 'disconnected', 'expired', 'error']
+        && isBoundedString(gm.lastSyncTime, 64)
+        && isBoundedString(gm.historyId, 128)
+        && isBoundedString(gm.lastError, 500)
+        && isBoundedString(gm.connectedByUid, 128)
+        && isBoundedString(gm.connectedByEmail, 254);
+    }
+
+    function isValidCompanyWorkspace(data) {
+      return isValidId(data.companyId)
+        && isNonEmptyString(data.name, 120)
+        && isBoundedString(data.defaultDepartmentId, 128)
+        && isValidCompanyGmailMeta(data.gmailMeta)
+        && (!('alertRules' in data) || isValidAlertRules(data.alertRules))
+        && data.emailNotificationsEnabled is bool
+        && data.whatsappNotificationsEnabled is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyMember(data, companyId, memberId) {
+      return isValidId(data.userId)
+        && data.userId == memberId
+        && data.companyId == companyId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && isNonEmptyString(data.displayName, 120)
+        && data.role in ['company_admin', 'team_leader', 'team_member']
+        && data.departmentIds is list && data.departmentIds.size() <= 10 && (data.departmentIds.size() == 0 || isNonEmptyString(data.departmentIds[0], 128))
+        && data.status in ['active', 'inactive']
+        && (!('whatsappPhone' in data) || (data.whatsappPhone is string && data.whatsappPhone.size() <= 32))
+        && data.notifyInApp is bool
+        && data.notifyWhatsApp is bool
+        && data.notifyEmail is bool
+        && (!('acceptedInviteId' in data) || isBoundedString(data.acceptedInviteId, 128))
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMembershipIndex(data, indexId) {
+      return data.indexId == indexId
+        && isValidId(data.userId)
+        && isValidId(data.companyId)
+        && indexId == data.userId + '_' + data.companyId
+        && isNonEmptyString(data.companyName, 120)
+        && data.role in ['company_admin', 'team_leader', 'team_member']
+        && data.status in ['active', 'inactive']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyDepartment(data, companyId, deptId) {
+      return data.deptId == deptId
+        && data.companyId == companyId
+        && isNonEmptyString(data.name, 80)
+        && (!('description' in data) || isBoundedString(data.description, 240))
+        && (!('leaderUserIds' in data) || (data.leaderUserIds is list && data.leaderUserIds.size() <= 10 && (data.leaderUserIds.size() == 0 || isNonEmptyString(data.leaderUserIds[0], 128))))
+        && data.isDefault is bool
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyRoutingRule(data, companyId, ruleId) {
+      return data.ruleId == ruleId
+        && data.companyId == companyId
+        && isNonEmptyString(data.name, 100)
+        && isNonEmptyString(data.departmentId, 128)
+        && data.priorityOrder is number && data.priorityOrder >= 1 && data.priorityOrder <= 1000
+        && (!('matchSenderEmails' in data) || (data.matchSenderEmails is list && data.matchSenderEmails.size() <= 25 && (data.matchSenderEmails.size() == 0 || isNonEmptyString(data.matchSenderEmails[0], 254))))
+        && (!('matchDomains' in data) || (data.matchDomains is list && data.matchDomains.size() <= 25 && (data.matchDomains.size() == 0 || isNonEmptyString(data.matchDomains[0], 120))))
+        && (!('matchKeywords' in data) || (data.matchKeywords is list && data.matchKeywords.size() <= 25 && (data.matchKeywords.size() == 0 || isNonEmptyString(data.matchKeywords[0], 80))))
+        && (!('matchPriorities' in data) || (data.matchPriorities is list && data.matchPriorities.size() <= 5 && data.matchPriorities.hasOnly(['CRITICAL', 'IMPORTANT', 'NORMAL'])))
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyInvitation(data, inviteId) {
+      return data.inviteId == inviteId
+        && isValidId(data.companyId)
+        && isNonEmptyString(data.companyName, 120)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.role in ['company_admin', 'team_leader', 'team_member']
+        && data.departmentIds is list && data.departmentIds.size() <= 10 && (data.departmentIds.size() == 0 || isNonEmptyString(data.departmentIds[0], 128))
+        && data.status in ['pending', 'accepted', 'revoked', 'expired']
+        && isValidId(data.invitedByUid)
+        && (!('invitedByName' in data) || isBoundedString(data.invitedByName, 120))
+        && isNonEmptyString(data.expiresAt, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyMailAlert(data, companyId, alertId) {
+      return data.alertId == alertId
+        && data.companyId == companyId
+        && isNonEmptyString(data.gmailMessageId, 128)
+        && (!('threadId' in data) || isBoundedString(data.threadId, 128))
+        && isBoundedString(data.sender, 200)
+        && isBoundedString(data.senderEmail, 254)
+        && isBoundedString(data.subject, 500)
+        && (!('bodyPreview' in data) || isBoundedString(data.bodyPreview, 600))
+        && (!('bodyText' in data) || isBoundedString(data.bodyText, 20000))
+        && isBoundedString(data.receivedAt, 64)
+        && data.priority in ['CRITICAL', 'IMPORTANT', 'NORMAL', 'PROMOTIONS', 'SPAM']
+        && (!('importanceScore' in data) || (data.importanceScore is number && data.importanceScore >= 0 && data.importanceScore <= 100))
+        && (!('urgency' in data) || data.urgency in ['critical', 'high', 'medium', 'low', 'none'])
+        && (!('aiSummary' in data) || isBoundedString(data.aiSummary, 1000))
+        && (!('actionRequired' in data) || isBoundedString(data.actionRequired, 500))
+        && (!('deadline' in data) || isBoundedString(data.deadline, 160))
+        && (!('isSpam' in data) || data.isSpam is bool)
+        && (!('spamScore' in data) || (data.spamScore is number && data.spamScore >= 0 && data.spamScore <= 100))
+        && (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20 && (data.attachments.size() == 0 || data.attachments[0] is map)))
+        && isBoundedString(data.departmentId, 128)
+        && isNonEmptyString(data.departmentName, 80)
+        && (!('matchedRuleId' in data) || isBoundedString(data.matchedRuleId, 128))
+        && (!('matchedRuleName' in data) || isBoundedString(data.matchedRuleName, 100))
+        && (!('alertRuleOutcome' in data) || data.alertRuleOutcome in ['spam_blocked', 'muted', 'boosted', 'neutral'])
+        && data.assignedUserIds is list && data.assignedUserIds.size() <= 50 && (data.assignedUserIds.size() == 0 || isNonEmptyString(data.assignedUserIds[0], 128))
+        && data.readByUserIds is list && data.readByUserIds.size() <= 50 && (data.readByUserIds.size() == 0 || isNonEmptyString(data.readByUserIds[0], 128))
+        && data.acknowledgedUserIds is list && data.acknowledgedUserIds.size() <= 50 && (data.acknowledgedUserIds.size() == 0 || isNonEmptyString(data.acknowledgedUserIds[0], 128))
+        && data.acknowledgedCount is number && data.acknowledgedCount >= 0 && data.acknowledgedCount <= 50
+        && data.pendingCount is number && data.pendingCount >= 0 && data.pendingCount <= 50
+        && (!('whatsappDispatchStatus' in data) || data.whatsappDispatchStatus in ['queued', 'sent', 'failed', 'skipped', 'unconfigured'])
+        && (!('emailDispatchStatus' in data) || data.emailDispatchStatus in ['queued', 'sent', 'failed', 'skipped', 'unconfigured'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyAcknowledgement(data, companyId, alertId, ackUserId) {
+      return data.userId == request.auth.uid
+        && data.userId == ackUserId
+        && data.companyId == companyId
+        && data.alertId == alertId
+        && isNonEmptyString(data.userName, 120)
+        && (!('userEmail' in data) || isBoundedString(data.userEmail, 254))
+        && (!('departmentId' in data) || isBoundedString(data.departmentId, 128))
+        && (!('note' in data) || isBoundedString(data.note, 240))
+        && data.acknowledgedAt is timestamp;
+    }
+
+    function isValidCompanyNotificationLog(data, companyId, logId) {
+      return data.logId == logId
+        && data.companyId == companyId
+        && isNonEmptyString(data.alertId, 128)
+        && isNonEmptyString(data.gmailMessageId, 128)
+        && isValidId(data.userId)
+        && (!('userName' in data) || isBoundedString(data.userName, 120))
+        && data.channel in ['in_app', 'whatsapp', 'email']
+        && (!('recipient' in data) || isBoundedString(data.recipient, 254))
+        && data.status in ['queued', 'sent', 'failed', 'skipped', 'unconfigured']
+        && data.attempts is number && data.attempts >= 0 && data.attempts <= 20
+        && (!('errorDetails' in data) || isBoundedString(data.errorDetails, 500))
+        && (!('sentAt' in data) || isBoundedString(data.sentAt, 64))
+        && data.updatedAt is timestamp;
+    }
+
+    // 9. User -> Company membership lookup index
+    match /user_company_memberships/{indexId} {
+      allow get: if isValidId(indexId) && isSignedIn() && (
+        (resource != null && (existing().userId == request.auth.uid || isCompanyAdmin(existing().companyId))) ||
+        (resource == null && isOwnedPrefixedId(indexId))
+      );
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(indexId)
+        && incoming().userId == request.auth.uid
+        && incoming().keys().hasAll(['indexId', 'userId', 'companyId', 'companyName', 'role', 'status', 'updatedAt'])
+        && incoming().keys().hasOnly(['indexId', 'userId', 'companyId', 'companyName', 'role', 'status', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidMembershipIndex(incoming(), indexId)
+        && existsAfter(memberPath(incoming().companyId, request.auth.uid))
+        && getAfter(memberPath(incoming().companyId, request.auth.uid)).data.role == incoming().role;
+      allow update: if isVerifiedUser()
+        && isValidId(indexId)
+        && isCompanyAdmin(existing().companyId)
+        && incoming().indexId == existing().indexId
+        && incoming().userId == existing().userId
+        && incoming().companyId == existing().companyId
+        && incoming().updatedAt == request.time
+        && isValidMembershipIndex(incoming(), indexId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'role', 'status', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(indexId) && (existing().userId == request.auth.uid || isCompanyAdmin(existing().companyId));
+    }
+
+    // 10. Top-level company invitations (queried by verified invitee email or by company admin)
+    match /company_invitations/{inviteId} {
+      allow get: if isValidId(inviteId) && isVerifiedUser() && (
+        ('email' in request.auth.token && request.auth.token.email is string && existing().email == request.auth.token.email.lower()) ||
+        isCompanyAdmin(existing().companyId)
+      );
+      allow list: if isVerifiedUser() && (
+        ('email' in request.auth.token && request.auth.token.email is string && existing().email == request.auth.token.email.lower()) ||
+        isCompanyAdmin(existing().companyId)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isCompanyAdmin(incoming().companyId)
+        && incoming().invitedByUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().keys().hasAll(['inviteId', 'companyId', 'companyName', 'email', 'role', 'departmentIds', 'status', 'invitedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['inviteId', 'companyId', 'companyName', 'email', 'role', 'departmentIds', 'status', 'invitedByUid', 'invitedByName', 'expiresAt', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidCompanyInvitation(incoming(), inviteId);
+      allow update: if isVerifiedUser()
+        && isValidId(inviteId)
+        && incoming().inviteId == existing().inviteId
+        && incoming().companyId == existing().companyId
+        && incoming().email == existing().email
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && (
+          (isCompanyAdmin(existing().companyId) && incoming().status in ['revoked', 'expired']) ||
+          (
+            existing().status == 'pending'
+            && 'email' in request.auth.token && request.auth.token.email is string
+            && existing().email == request.auth.token.email.lower()
+            && incoming().status == 'accepted'
+            && existsAfter(memberPath(existing().companyId, request.auth.uid))
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(inviteId) && isCompanyAdmin(existing().companyId);
+    }
+
+    // 11. Company Workspaces & isolated subcollections
+    match /companies/{companyId} {
+      allow get: if isValidId(companyId) && isActiveCompanyMember(companyId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(companyId)
+        && incoming().companyId == companyId
+        && incoming().createdBy == request.auth.uid
+        && incoming().keys().hasAll(['companyId', 'name', 'defaultDepartmentId', 'gmailMeta', 'emailNotificationsEnabled', 'whatsappNotificationsEnabled', 'createdBy', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['companyId', 'name', 'defaultDepartmentId', 'gmailMeta', 'alertRules', 'emailNotificationsEnabled', 'whatsappNotificationsEnabled', 'createdBy', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidCompanyWorkspace(incoming())
+        && existsAfter(memberPath(companyId, request.auth.uid))
+        && getAfter(memberPath(companyId, request.auth.uid)).data.role == 'company_admin';
+      allow update: if isVerifiedUser()
+        && isValidId(companyId)
+        && isCompanyAdmin(companyId)
+        && incoming().companyId == existing().companyId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isValidCompanyWorkspace(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'defaultDepartmentId', 'gmailMeta', 'alertRules',
+          'emailNotificationsEnabled', 'whatsappNotificationsEnabled', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      // 11a. Company members
+      match /members/{memberId} {
+        allow get: if isValidId(companyId) && isValidId(memberId) && (
+          isActiveCompanyMember(companyId) ||
+          (isSignedIn() && request.auth.uid == memberId)
+        );
+        allow list: if isActiveCompanyMember(companyId);
+        allow create: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(memberId)
+          && incoming().keys().hasAll(['userId', 'companyId', 'email', 'displayName', 'role', 'departmentIds', 'status', 'notifyInApp', 'notifyWhatsApp', 'notifyEmail', 'joinedAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['userId', 'companyId', 'email', 'displayName', 'role', 'departmentIds', 'status', 'whatsappPhone', 'notifyInApp', 'notifyWhatsApp', 'notifyEmail', 'acceptedInviteId', 'joinedAt', 'updatedAt'])
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && isValidCompanyMember(incoming(), companyId, memberId)
+          && (
+            // Company creator bootstrapping their own Company Admin record
+            (
+              request.auth.uid == memberId
+              && incoming().role == 'company_admin'
+              && incoming().status == 'active'
+              && getAfter(/databases/$(database)/documents/companies/$(companyId)).data.createdBy == request.auth.uid
+            ) ||
+            // Existing Company Admin adding a member
+            isCompanyAdmin(companyId) ||
+            // Invited verified user accepting a matching pending invitation (no privilege escalation)
+            (
+              request.auth.uid == memberId
+              && incoming().status == 'active'
+              && 'acceptedInviteId' in incoming()
+              && isValidId(incoming().acceptedInviteId)
+              && exists(/databases/$(database)/documents/company_invitations/$(incoming().acceptedInviteId))
+              && get(/databases/$(database)/documents/company_invitations/$(incoming().acceptedInviteId)).data.companyId == companyId
+              && get(/databases/$(database)/documents/company_invitations/$(incoming().acceptedInviteId)).data.status == 'pending'
+              && 'email' in request.auth.token && request.auth.token.email is string
+              && get(/databases/$(database)/documents/company_invitations/$(incoming().acceptedInviteId)).data.email == request.auth.token.email.lower()
+              && get(/databases/$(database)/documents/company_invitations/$(incoming().acceptedInviteId)).data.role == incoming().role
+            )
+          );
+        allow update: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(memberId)
+          && incoming().userId == existing().userId
+          && incoming().companyId == existing().companyId
+          && incoming().email == existing().email
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && isValidCompanyMember(incoming(), companyId, memberId)
+          && (
+            // Tier 1: Company Admin manages role, departments, status, and contact fields
+            (
+              isCompanyAdmin(companyId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'role', 'departmentIds', 'status', 'displayName', 'whatsappPhone',
+                'notifyInApp', 'notifyWhatsApp', 'notifyEmail', 'updatedAt'
+              ])
+            ) ||
+            // Tier 2: Active member updates only their own notification preferences
+            (
+              request.auth.uid == memberId
+              && existing().status == 'active'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'whatsappPhone', 'notifyInApp', 'notifyWhatsApp', 'notifyEmail', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(memberId) && isCompanyAdmin(companyId) && request.auth.uid != memberId;
+      }
+
+      // 11b. Company departments
+      match /departments/{deptId} {
+        allow get: if isValidId(companyId) && isValidId(deptId) && isActiveCompanyMember(companyId);
+        allow list: if isActiveCompanyMember(companyId);
+        allow create: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(deptId)
+          && (
+            isCompanyAdmin(companyId) ||
+            getAfter(/databases/$(database)/documents/companies/$(companyId)).data.createdBy == request.auth.uid
+          )
+          && incoming().keys().hasAll(['deptId', 'companyId', 'name', 'isDefault', 'active', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['deptId', 'companyId', 'name', 'description', 'leaderUserIds', 'isDefault', 'active', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isValidCompanyDepartment(incoming(), companyId, deptId);
+        allow update: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(deptId)
+          && isCompanyAdmin(companyId)
+          && incoming().deptId == existing().deptId
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isValidCompanyDepartment(incoming(), companyId, deptId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'leaderUserIds', 'isDefault', 'active', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(deptId) && isCompanyAdmin(companyId);
+      }
+
+      // 11c. Department routing rules
+      match /routing_rules/{ruleId} {
+        allow get: if isValidId(companyId) && isValidId(ruleId) && isActiveCompanyMember(companyId);
+        allow list: if isActiveCompanyMember(companyId);
+        allow create: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(ruleId)
+          && isCompanyAdmin(companyId)
+          && incoming().keys().hasAll(['ruleId', 'companyId', 'name', 'departmentId', 'priorityOrder', 'active', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ruleId', 'companyId', 'name', 'departmentId', 'priorityOrder', 'matchSenderEmails', 'matchDomains', 'matchKeywords', 'matchPriorities', 'active', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isValidCompanyRoutingRule(incoming(), companyId, ruleId);
+        allow update: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(ruleId)
+          && isCompanyAdmin(companyId)
+          && incoming().ruleId == existing().ruleId
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isValidCompanyRoutingRule(incoming(), companyId, ruleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'departmentId', 'priorityOrder', 'matchSenderEmails',
+            'matchDomains', 'matchKeywords', 'matchPriorities', 'active', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(ruleId) && isCompanyAdmin(companyId);
+      }
+
+      // 11d. Shared company mail alerts (isolated to admins or assigned recipients)
+      match /alerts/{alertId} {
+        allow get: if isValidId(companyId) && isValidId(alertId) && isActiveCompanyMember(companyId) && (
+          resource == null ||
+          isCompanyAdmin(companyId) ||
+          request.auth.uid in existing().assignedUserIds
+        );
+        allow list: if isActiveCompanyMember(companyId) && (
+          isCompanyAdmin(companyId) ||
+          request.auth.uid in existing().assignedUserIds
+        );
+        allow create: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(alertId)
+          && isCompanyAdmin(companyId)
+          && incoming().acknowledgedCount == 0
+          && incoming().acknowledgedUserIds.size() == 0
+          && incoming().keys().hasAll([
+            'alertId', 'companyId', 'gmailMessageId', 'sender', 'senderEmail', 'subject',
+            'receivedAt', 'priority', 'departmentId', 'departmentName', 'assignedUserIds',
+            'readByUserIds', 'acknowledgedUserIds', 'acknowledgedCount', 'pendingCount',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'alertId', 'companyId', 'gmailMessageId', 'threadId', 'sender', 'senderEmail',
+            'subject', 'bodyPreview', 'bodyText', 'receivedAt', 'priority', 'importanceScore',
+            'urgency', 'aiSummary', 'actionRequired', 'deadline', 'isSpam', 'spamScore',
+            'attachments', 'departmentId', 'departmentName', 'matchedRuleId', 'matchedRuleName',
+            'alertRuleOutcome', 'assignedUserIds', 'readByUserIds', 'acknowledgedUserIds',
+            'acknowledgedCount', 'pendingCount', 'whatsappDispatchStatus', 'emailDispatchStatus',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isValidCompanyMailAlert(incoming(), companyId, alertId);
+        allow update: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(alertId)
+          && isActiveCompanyMember(companyId)
+          && incoming().alertId == existing().alertId
+          && incoming().companyId == existing().companyId
+          && incoming().gmailMessageId == existing().gmailMessageId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isValidCompanyMailAlert(incoming(), companyId, alertId)
+          && (
+            // Tier 1: Company Admin updates routing or dispatch status
+            (
+              isCompanyAdmin(companyId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'departmentId', 'departmentName', 'matchedRuleId', 'matchedRuleName',
+                'assignedUserIds', 'pendingCount', 'whatsappDispatchStatus',
+                'emailDispatchStatus', 'readByUserIds', 'updatedAt'
+              ])
+            ) ||
+            // Tier 2a: Assigned member marks alert read (NEVER alters acknowledgement fields)
+            (
+              request.auth.uid in existing().assignedUserIds
+              && incoming().diff(existing()).affectedKeys().hasOnly(['readByUserIds', 'updatedAt'])
+            ) ||
+            // Tier 2b: Assigned member explicitly acknowledges (atomic with acknowledgement subcollection doc)
+            (
+              (isCompanyAdmin(companyId) || request.auth.uid in existing().assignedUserIds)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledgedUserIds', 'acknowledgedCount', 'pendingCount', 'updatedAt'])
+              && request.auth.uid in incoming().acknowledgedUserIds
+              && existsAfter(/databases/$(database)/documents/companies/$(companyId)/alerts/$(alertId)/acknowledgements/$(request.auth.uid))
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(alertId) && isCompanyAdmin(companyId);
+
+        // 11e. Immutable explicit acknowledgement records
+        match /acknowledgements/{ackUserId} {
+          allow get: if isValidId(companyId) && isValidId(alertId) && isValidId(ackUserId) && isActiveCompanyMember(companyId) && (
+            isCompanyLeader(companyId) || request.auth.uid == ackUserId
+          );
+          allow list: if isActiveCompanyMember(companyId) && (
+            isCompanyLeader(companyId) || existing().userId == request.auth.uid
+          );
+          allow create: if isVerifiedUser()
+            && isValidId(companyId)
+            && isValidId(alertId)
+            && isValidId(ackUserId)
+            && isActiveCompanyMember(companyId)
+            && request.auth.uid == ackUserId
+            && incoming().keys().hasAll(['userId', 'companyId', 'alertId', 'userName', 'acknowledgedAt'])
+            && incoming().keys().hasOnly(['userId', 'companyId', 'alertId', 'userName', 'userEmail', 'departmentId', 'note', 'acknowledgedAt'])
+            && incoming().acknowledgedAt == request.time
+            && isValidCompanyAcknowledgement(incoming(), companyId, alertId, ackUserId);
+          allow update, delete: if false;
+        }
+      }
+
+      // 11f. Deduplicated delivery logs (WhatsApp, email, in-app)
+      match /notification_logs/{logId} {
+        allow get: if isValidId(companyId) && isValidId(logId) && isActiveCompanyMember(companyId) && (
+          isCompanyAdmin(companyId) || existing().userId == request.auth.uid
+        );
+        allow list: if isActiveCompanyMember(companyId) && (
+          isCompanyAdmin(companyId) || existing().userId == request.auth.uid
+        );
+        allow create: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(logId)
+          && isCompanyAdmin(companyId)
+          && incoming().keys().hasAll(['logId', 'companyId', 'alertId', 'gmailMessageId', 'userId', 'channel', 'status', 'attempts', 'updatedAt'])
+          && incoming().keys().hasOnly(['logId', 'companyId', 'alertId', 'gmailMessageId', 'userId', 'userName', 'channel', 'recipient', 'status', 'attempts', 'errorDetails', 'sentAt', 'updatedAt'])
+          && incoming().updatedAt == request.time
+          && isValidCompanyNotificationLog(incoming(), companyId, logId);
+        allow update: if isVerifiedUser()
+          && isValidId(companyId)
+          && isValidId(logId)
+          && isCompanyAdmin(companyId)
+          && incoming().logId == existing().logId
+          && incoming().companyId == existing().companyId
+          && incoming().alertId == existing().alertId
+          && incoming().userId == existing().userId
+          && incoming().channel == existing().channel
+          && incoming().updatedAt == request.time
+          && isValidCompanyNotificationLog(incoming(), companyId, logId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'attempts', 'errorDetails', 'sentAt', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(logId) && isCompanyAdmin(companyId);
+      }
+    }
   }
 }
