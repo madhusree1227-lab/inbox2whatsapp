@@ -1,8 +1,10 @@
 import type {
+  AlertRulesPreferences,
   EmailClassification,
   EmailRecord,
   NotificationPreferences,
 } from '../types/app';
+import { evaluateAlertRules } from './alertRules';
 import { sanitizeFirestoreId, truncateText } from './emailParser';
 
 export interface NotificationEligibility {
@@ -49,12 +51,16 @@ export function isWithinQuietHours(
 }
 
 export function evaluateNotificationEligibility(
-  email: Pick<EmailRecord, 'classification' | 'isSpam' | 'importanceScore'>,
+  email: Pick<EmailRecord, 'classification' | 'isSpam' | 'importanceScore'> &
+    Partial<Pick<EmailRecord, 'sender' | 'senderEmail' | 'subject' | 'bodyPreview' | 'aiSummary'>>,
   prefs: NotificationPreferences,
   importanceThreshold: number,
-  now: Date = new Date()
+  now: Date = new Date(),
+  alertRules?: Partial<AlertRulesPreferences> | null
 ): NotificationEligibility {
-  if (email.isSpam || email.classification === 'SPAM') {
+  const ruleEval = evaluateAlertRules(email, alertRules);
+
+  if (ruleEval.outcome === 'spam_blocked' || email.isSpam || email.classification === 'SPAM') {
     return {
       eligible: false,
       priority: null,
@@ -62,19 +68,11 @@ export function evaluateNotificationEligibility(
     };
   }
 
-  if (email.classification === 'PROMOTIONS') {
+  if (ruleEval.outcome === 'muted') {
     return {
       eligible: false,
       priority: null,
-      reason: 'Promotional emails are muted from WhatsApp alerts.',
-    };
-  }
-
-  if (email.classification === 'NORMAL') {
-    return {
-      eligible: false,
-      priority: null,
-      reason: 'Normal priority emails do not trigger WhatsApp alerts.',
+      reason: ruleEval.reason,
     };
   }
 
@@ -98,6 +96,44 @@ export function evaluateNotificationEligibility(
       eligible: true,
       priority: 'CRITICAL',
       reason: 'Critical alert bypasses quiet hours and score threshold.',
+    };
+  }
+
+  if (ruleEval.outcome === 'boosted') {
+    if (!prefs.importantAlerts && !prefs.criticalAlerts) {
+      return {
+        eligible: false,
+        priority: null,
+        reason: 'Important email alerts are disabled in settings.',
+      };
+    }
+    if (isWithinQuietHours(now, prefs.quietHoursEnabled, prefs.quietHoursStart, prefs.quietHoursEnd)) {
+      return {
+        eligible: false,
+        priority: null,
+        reason: `Held due to quiet hours (${prefs.quietHoursStart}–${prefs.quietHoursEnd}).`,
+      };
+    }
+    return {
+      eligible: true,
+      priority: 'IMPORTANT',
+      reason: ruleEval.reason,
+    };
+  }
+
+  if (email.classification === 'PROMOTIONS') {
+    return {
+      eligible: false,
+      priority: null,
+      reason: 'Promotional emails are muted from WhatsApp alerts.',
+    };
+  }
+
+  if (email.classification === 'NORMAL') {
+    return {
+      eligible: false,
+      priority: null,
+      reason: 'Normal priority emails do not trigger WhatsApp alerts.',
     };
   }
 

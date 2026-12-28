@@ -235,15 +235,16 @@ test('proxy rejects HTML 200 and empty 200 responses and checks /health returns 
   }
 });
 
-test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup vs busy vs restarting vs unknown send timeout', async () => {
-  let mode: 'sent' | 'unknown_timeout' | 'failed_lookup' | 'busy_409' | 'restarting_409' = 'sent';
+test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup vs busy vs restarting vs resuming vs unknown send timeout', async () => {
+  let mode: 'sent' | 'resumed_sent' | 'unknown_timeout' | 'failed_lookup' | 'busy_409' | 'restarting_409' | 'resuming_409' = 'sent';
   const server = http.createServer((_req, res) => {
-    if (mode === 'sent') {
+    if (mode === 'sent' || mode === 'resumed_sent') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           confirmed: true,
           status: 'sent',
+          resumed: mode === 'resumed_sent',
           messageId: 'true_1234567890@c.us_ABC123',
           recipient: '1234567890',
           sentAt: '2026-12-25T10:00:00.000Z',
@@ -285,6 +286,18 @@ test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup v
       );
       return;
     }
+    if (mode === 'resuming_409') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          confirmed: false,
+          status: 'failed',
+          resuming: true,
+          error: 'Resuming saved WhatsApp session in the background. Message was not sent — please retry in 15–30 seconds.',
+        })
+      );
+      return;
+    }
     res.writeHead(504, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -309,7 +322,13 @@ test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup v
     const sent = await sendWhatsAppMessage('user_1', { message: 'Hi' });
     assert.equal(sent.confirmed, true);
     assert.equal(sent.status, 'sent');
+    assert.equal(sent.resumed, false);
     assert.equal(sent.messageId, 'true_1234567890@c.us_ABC123');
+
+    mode = 'resumed_sent';
+    const resumedSent = await sendWhatsAppMessage('user_1', { message: 'Hi' });
+    assert.equal(resumedSent.confirmed, true);
+    assert.equal(resumedSent.resumed, true);
 
     mode = 'unknown_timeout';
     const unknown = await sendWhatsAppMessage('user_1', { message: 'Hi' });
@@ -334,6 +353,13 @@ test('sendWhatsAppMessage propagates messageId and distinguishes failed lookup v
     assert.equal(restarting.confirmed, false);
     assert.equal(restarting.status, 'failed');
     assert.match(restarting.error || '', /restarting/i);
+
+    mode = 'resuming_409';
+    const resuming = await sendWhatsAppMessage('user_1', { message: 'Hi' });
+    assert.equal(resuming.confirmed, false);
+    assert.equal(resuming.status, 'failed');
+    assert.equal(resuming.resuming, true);
+    assert.match(resuming.error || '', /Resuming saved WhatsApp session/i);
   } finally {
     if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
     else process.env.WHATSAPP_SERVICE_URL = prevUrl;
@@ -350,12 +376,12 @@ test('getWorkerRequestTimeoutMs uses safe defaults and respects WHATSAPP_WORKER_
     assert.equal(getWorkerRequestTimeoutMs('status'), 20000);
     assert.equal(getWorkerRequestTimeoutMs('connect'), 35000);
     assert.equal(getWorkerRequestTimeoutMs('disconnect'), 35000);
-    assert.equal(getWorkerRequestTimeoutMs('send'), 82000);
+    assert.equal(getWorkerRequestTimeoutMs('send'), 100000);
 
     process.env.WHATSAPP_WORKER_TIMEOUT_MS = '45000';
     assert.equal(getWorkerRequestTimeoutMs('status'), 45000);
     assert.equal(getWorkerRequestTimeoutMs('connect'), 45000);
-    assert.equal(getWorkerRequestTimeoutMs('send'), 82000);
+    assert.equal(getWorkerRequestTimeoutMs('send'), 100000);
 
     process.env.WHATSAPP_WORKER_TIMEOUT_MS = '500';
     assert.equal(getWorkerRequestTimeoutMs('connect'), 35000);

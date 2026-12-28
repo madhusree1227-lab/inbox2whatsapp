@@ -24,6 +24,7 @@ import {
   type UserSettings,
   type WhatsAppSessionMeta,
 } from '../types/app';
+import { sanitizeAlertRules } from '../utils/alertRules';
 import { sanitizeFirestoreId, truncateText } from '../utils/emailParser';
 import { db, handleFirestoreError, OperationType } from './firebase';
 
@@ -164,6 +165,7 @@ export async function loadUserSettings(userId: string): Promise<UserSettings> {
           ...defaults.privacyPreferences,
           ...(data.privacyPreferences || {}),
         },
+        alertRules: sanitizeAlertRules(data.alertRules || defaults.alertRules),
         correctionHints: Array.isArray(data.correctionHints) ? data.correctionHints.slice(0, 30) : [],
       };
     } catch (err) {
@@ -217,6 +219,7 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
           storeFullBody: Boolean(settings.privacyPreferences.storeFullBody),
           redactSensitivePreview: Boolean(settings.privacyPreferences.redactSensitivePreview),
         },
+        alertRules: sanitizeAlertRules(settings.alertRules),
         correctionHints: (settings.correctionHints || [])
           .map((h) => truncateText(h, 240))
           .filter(Boolean)

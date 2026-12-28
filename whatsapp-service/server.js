@@ -1578,9 +1578,9 @@ function view(session, userId) {
       connectedAt: persistedProfile ? meta?.connectedAt || null : null,
       lastActiveAt: meta?.lastActiveAt || null,
       message: hibernated
-        ? 'Your WhatsApp session was paused to free worker memory. Click Connect to resume instantly without scanning QR again.'
+        ? 'Your WhatsApp session is paused to save worker memory and will auto-resume when sending alerts, or click Resume WhatsApp Session now.'
         : persistedProfile
-        ? 'Saved WhatsApp session found on disk. Click Connect to resume.'
+        ? 'Saved WhatsApp session found on disk and will auto-resume on send, or click Resume WhatsApp Session now.'
         : 'WhatsApp Web is not connected.',
       error: null,
     };
@@ -1969,11 +1969,111 @@ app.post('/internal/whatsapp/disconnect', async (req, res) => {
 });
 
 // Timeout hierarchy (must remain coordinated with server/whatsappProxy.ts and src/lib/apiClient.ts):
-// Worker lookup (10s) + send (45s) = 55s <= Proxy (82s) < Client (90s) < Puppeteer protocolTimeout (120s).
+// Worker auto-resume (<=35s) + lookup (10s) + send (45s) = 90s <= Proxy (100s) < Client (110s) < Puppeteer protocolTimeout (120s).
+const AUTO_RESUME_WAIT_MS = Math.max(2000, Math.min(45000, Number(process.env.WA_AUTO_RESUME_WAIT_MS) || 35000));
 const LOCAL_LOOKUP_TIMEOUT_MS = 3000;
 const NUMBER_LOOKUP_TIMEOUT_MS = 10000;
 const SEND_MESSAGE_TIMEOUT_MS = 45000;
 const MAX_CONSECUTIVE_SEND_TIMEOUTS = 2;
+
+function hasPersistedSession(userId) {
+  return Boolean(userId && fs.existsSync(profileDir(userId)) && fs.existsSync(markerFile(userId)));
+}
+
+async function ensureSessionReadyForSend(userId) {
+  const initial = sessions.get(userId);
+  clearStaleRestartFlag(initial);
+  if (initial?.status === 'connected' && initial.client && !initial.closed && !initial.restarting) {
+    return { ok: true, session: initial, resumed: false };
+  }
+  if (initial?.status === 'qr_ready') {
+    return {
+      ok: false,
+      code: 409,
+      status: 'failed',
+      error: 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
+    };
+  }
+  if (!hasPersistedSession(userId)) {
+    return {
+      ok: false,
+      code: 409,
+      status: 'failed',
+      error: initial?.restarting
+        ? 'WhatsApp Web session is restarting. Message was not sent — wait a moment and try again.'
+        : 'Personal WhatsApp is not connected. Message was not sent.',
+    };
+  }
+
+  const startResult = await withLock(userId, async () => {
+    let cur = sessions.get(userId);
+    clearStaleRestartFlag(cur);
+    if (cur?.status === 'connected' && cur.client && !cur.closed && !cur.restarting) {
+      return { ready: true, session: cur };
+    }
+    if (cur?.status === 'qr_ready') {
+      return {
+        errorCode: 409,
+        error: 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
+      };
+    }
+    if (!cur || (cur.closed && !cur.restarting) || cur.status === 'disconnected' || cur.status === 'error') {
+      if (cur) await close(cur);
+      const hasCapacity = await hibernateIdleSessionIfNeeded(userId);
+      if (!hasCapacity) {
+        return {
+          errorCode: 429,
+          error: `All ${MAX_SESSIONS} active WhatsApp worker slots are currently busy sending or scanning QR codes. Message was not sent — try again shortly.`,
+        };
+      }
+      cur = start(userId);
+      log(userId, 'auto_resume_started_on_send');
+    }
+    return { ready: false, session: cur };
+  });
+
+  if (startResult.ready) {
+    return { ok: true, session: startResult.session, resumed: false };
+  }
+  if (startResult.error) {
+    return { ok: false, code: startResult.errorCode || 409, status: 'failed', error: startResult.error };
+  }
+
+  const deadline = Date.now() + AUTO_RESUME_WAIT_MS;
+  while (Date.now() < deadline && !shuttingDown) {
+    const latest = sessions.get(userId);
+    clearStaleRestartFlag(latest);
+    if (latest?.status === 'connected' && latest.client && !latest.closed && !latest.restarting) {
+      log(userId, 'auto_resume_ready_on_send');
+      return { ok: true, session: latest, resumed: true };
+    }
+    if (latest?.status === 'qr_ready') {
+      return {
+        ok: false,
+        code: 409,
+        status: 'failed',
+        error: 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
+      };
+    }
+    if (latest && !latest.restarting && (latest.status === 'error' || latest.closed)) {
+      return {
+        ok: false,
+        code: 409,
+        status: 'failed',
+        error: latest.error || 'Failed to resume saved WhatsApp session. Message was not sent.',
+      };
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  return {
+    ok: false,
+    code: 409,
+    status: 'failed',
+    resuming: true,
+    error: 'Resuming saved WhatsApp session in the background. Message was not sent — please retry in 15–30 seconds.',
+  };
+}
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -2013,18 +2113,15 @@ app.post('/internal/whatsapp/send', async (req, res) => {
     return reject(400, 'Enter the phone number with its country code.', { status: 'failed' });
   }
 
-  const session = sessions.get(req.userId);
-  clearStaleRestartFlag(session);
-  if (session?.restarting) {
-    return reject(
-      409,
-      'WhatsApp Web session is restarting. Message was not sent — wait a moment and try again.',
-      { status: 'failed' }
-    );
+  const readiness = await ensureSessionReadyForSend(req.userId);
+  if (!readiness.ok || !readiness.session?.client) {
+    return reject(readiness.code || 409, readiness.error || 'Personal WhatsApp is not connected. Message was not sent.', {
+      status: readiness.status || 'failed',
+      ...(readiness.resuming ? { resuming: true } : {}),
+    });
   }
-  if (session?.status !== 'connected' || !session.client) {
-    return reject(409, 'Personal WhatsApp is not connected. Message was not sent.', { status: 'failed' });
-  }
+  const session = readiness.session;
+  const autoResumed = Boolean(readiness.resumed);
 
   // Prevent concurrent Runtime.callFunctionOn evaluations from overloading the single Chromium page.
   if (session.sendInFlight) {
@@ -2226,6 +2323,7 @@ app.post('/internal/whatsapp/send', async (req, res) => {
       return res.json({
         confirmed: true,
         status: 'sent',
+        resumed: autoResumed,
         messageId: sent.id._serialized,
         recipient: chatId.split('@')[0],
         sentAt: session.lastActiveAt,

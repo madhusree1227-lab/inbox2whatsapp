@@ -142,6 +142,7 @@
         "syncPreferences": { "type": "object" },
         "aiPreferences": { "type": "object" },
         "privacyPreferences": { "type": "object" },
+        "alertRules": { "type": "object" },
         "correctionHints": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

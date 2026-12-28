@@ -276,3 +276,126 @@ test('whatsapp-service admin diagnostics checks auth, DNS/HTTP target connectivi
   );
   assert.equal(fs.existsSync(path.join(sessionDir, `active-${accountAUid}`)), true);
 });
+
+test('whatsapp-service /internal/whatsapp/send auto-resumes only when LocalAuth and active marker exist', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-worker-autoresume-'));
+  const sessionDir = path.join(tmpDir, 'sessions');
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+
+  // User with profile folder ONLY (no active marker, e.g., never completed QR pairing) must NOT auto-resume
+  const partialUid = 'partialUser01';
+  fs.mkdirSync(path.join(sessionDir, `session-${partialUid}`), { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, `session-${partialUid}`, 'Default'), 'partial');
+
+  // Primary user with newer activity occupies the MAX_SESSIONS=1 startup slot
+  const primaryUid = 'activePrimary01';
+  fs.mkdirSync(path.join(sessionDir, `session-${primaryUid}`), { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, `session-${primaryUid}`, 'Default'), 'primary-auth');
+  fs.writeFileSync(path.join(sessionDir, `active-${primaryUid}`), '');
+  fs.writeFileSync(
+    path.join(sessionDir, `meta-${primaryUid}.json`),
+    JSON.stringify({ userId: primaryUid, accountPhone: '+15550009999', lastActiveAt: '2026-12-28T01:00:00.000Z' })
+  );
+
+  // Linked hibernated user (older activity, both session directory and active marker present)
+  const hibernatedUid = 'hibernatedUser02';
+  fs.mkdirSync(path.join(sessionDir, `session-${hibernatedUid}`), { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, `session-${hibernatedUid}`, 'Default'), 'hibernated-auth');
+  fs.writeFileSync(path.join(sessionDir, `active-${hibernatedUid}`), '');
+  fs.writeFileSync(
+    path.join(sessionDir, `meta-${hibernatedUid}.json`),
+    JSON.stringify({
+      userId: hibernatedUid,
+      accountPhone: '+15550001122',
+      lastActiveAt: '2026-12-27T01:00:00.000Z',
+      hibernated: true,
+    })
+  );
+
+  // Use a non-existent Chromium executable so auto-resume fails fast without downloading/launching Chrome in unit tests,
+  // while still verifying that auto-resume was triggered ONLY for hibernatedUid and never for partialUid/unlinkedUid.
+  const port = await getFreePort();
+  const secret = 'auto-resume-secret-at-least-32-chars-long';
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, [path.resolve(process.cwd(), 'whatsapp-service/server.js')], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      SESSION_DIR: sessionDir,
+      WA_RUNTIME_DIR: runtimeDir,
+      WHATSAPP_SERVICE_SECRET: secret,
+      MAX_SESSIONS: '1',
+      MAX_RECONNECTS: '0',
+      WA_AUTO_RESUME_WAIT_MS: '2000',
+      PUPPETEER_EXECUTABLE_PATH: path.join(tmpDir, 'missing-chrome'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await waitForHealth(baseUrl);
+
+  const sendHeaders = (uid) => ({
+    Authorization: `Bearer ${secret}`,
+    'X-User-Id': uid,
+    'Content-Type': 'application/json',
+  });
+
+  // 1. Never-linked user fails immediately with 409 not connected
+  const unlinkedRes = await fetch(`${baseUrl}/internal/whatsapp/send`, {
+    method: 'POST',
+    headers: sendHeaders('neverLinked00'),
+    body: JSON.stringify({ userId: 'neverLinked00', message: 'Test alert' }),
+  });
+  assert.equal(unlinkedRes.status, 409);
+  const unlinkedBody = await unlinkedRes.json();
+  assert.equal(unlinkedBody.confirmed, false);
+  assert.match(unlinkedBody.error, /not connected/i);
+
+  // 2. Partial profile without active marker also fails immediately without booting browser
+  const partialRes = await fetch(`${baseUrl}/internal/whatsapp/send`, {
+    method: 'POST',
+    headers: sendHeaders(partialUid),
+    body: JSON.stringify({ userId: partialUid, message: 'Test alert' }),
+  });
+  assert.equal(partialRes.status, 409);
+  const partialBody = await partialRes.json();
+  assert.equal(partialBody.confirmed, false);
+  assert.match(partialBody.error, /not connected/i);
+
+  // 3. Status before send clearly notes auto-resume on send
+  const preStatusRes = await fetch(`${baseUrl}/internal/whatsapp/status?userId=${hibernatedUid}`, {
+    headers: { Authorization: `Bearer ${secret}`, 'X-User-Id': hibernatedUid },
+  });
+  const preStatus = await preStatusRes.json();
+  assert.equal(preStatus.hasPersistedSession, true);
+  assert.match(preStatus.message, /auto-resume/i);
+
+  // 4. Hibernated user triggers auto-resume on send (and never falsely confirms delivery when browser launch cannot succeed)
+  const resumeSendRes = await fetch(`${baseUrl}/internal/whatsapp/send`, {
+    method: 'POST',
+    headers: sendHeaders(hibernatedUid),
+    body: JSON.stringify({ userId: hibernatedUid, message: 'Important alert' }),
+  });
+  assert.equal(resumeSendRes.status, 409);
+  const resumeSendBody = await resumeSendRes.json();
+  assert.equal(resumeSendBody.confirmed, false);
+  assert.equal(resumeSendBody.status, 'failed');
+  assert.notEqual(resumeSendBody.error, 'Personal WhatsApp is not connected. Message was not sent.');
+
+  // 5. Persisted LocalAuth files and active marker remain intact
+  assert.equal(fs.existsSync(path.join(sessionDir, `session-${hibernatedUid}`, 'Default')), true);
+  assert.equal(fs.existsSync(path.join(sessionDir, `active-${hibernatedUid}`)), true);
+});

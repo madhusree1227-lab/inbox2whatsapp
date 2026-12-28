@@ -143,3 +143,45 @@ test('formatPushSubscriptionError produces clear messages for timeouts, key conf
   abortErr.name = 'AbortError';
   assert.match(formatPushSubscriptionError(abortErr, 'subscribe'), /Edge WNS \/ Chrome FCM/);
 });
+
+test('evaluateAlertPriority boosts VIP/priority keyword emails and suppresses muted rules', () => {
+  const prefs = { criticalAlerts: true, importantAlerts: true, normalAlerts: false };
+  const rules = {
+    vipSenders: ['boss@company.com'],
+    mutedDomains: ['promo.example.com'],
+    priorityKeywords: ['urgent invoice'],
+    muteKeywords: ['digest'],
+  };
+
+  assert.deepEqual(
+    evaluateAlertPriority(
+      {
+        classification: 'NORMAL',
+        isSpam: false,
+        importanceScore: 25,
+        senderEmail: 'boss@company.com',
+        subject: 'Quick check-in',
+      },
+      prefs,
+      60,
+      rules
+    ),
+    { notify: true, priority: 'IMPORTANT', reason: 'vip_sender' }
+  );
+
+  assert.deepEqual(
+    evaluateAlertPriority(
+      {
+        classification: 'CRITICAL',
+        isSpam: false,
+        importanceScore: 95,
+        senderEmail: 'alerts@mail.promo.example.com',
+        subject: 'Sale ending soon',
+      },
+      prefs,
+      60,
+      rules
+    ),
+    { notify: false, priority: null, reason: 'muted_domain' }
+  );
+});

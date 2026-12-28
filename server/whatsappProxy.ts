@@ -293,7 +293,7 @@ async function probeWorkerHealth(baseUrl: string): Promise<string | null> {
 export type WorkerOperation = 'status' | 'connect' | 'disconnect' | 'send';
 
 export function getWorkerRequestTimeoutMs(operation: WorkerOperation): number {
-  if (operation === 'send') return 82000;
+  if (operation === 'send') return 100000;
   const rawOverride = Number(process.env.WHATSAPP_WORKER_TIMEOUT_MS);
   if (Number.isFinite(rawOverride) && rawOverride >= 10000) {
     return Math.min(120000, Math.floor(rawOverride));
@@ -582,6 +582,8 @@ export async function sendWhatsAppMessage(
 ): Promise<{
   confirmed: boolean;
   status: 'sent' | 'failed' | 'unknown';
+  resumed?: boolean;
+  resuming?: boolean;
   messageId?: string;
   recipient?: string;
   sentAt?: string;
@@ -613,6 +615,8 @@ export async function sendWhatsAppMessage(
     const res = await callWorker<{
       confirmed?: boolean;
       status?: 'sent' | 'failed' | 'unknown';
+      resumed?: boolean;
+      resuming?: boolean;
       timedOut?: boolean;
       messageId?: string;
       recipient?: string;
@@ -621,7 +625,7 @@ export async function sendWhatsAppMessage(
     }>('/internal/whatsapp/send', {
       method: 'POST',
       userId,
-      timeoutMs: 82000,
+      timeoutMs: getWorkerRequestTimeoutMs('send'),
       body: {
         userId,
         recipientPhone: input.recipientPhone || '',
@@ -631,10 +635,13 @@ export async function sendWhatsAppMessage(
 
     const elapsedMs = Date.now() - startedAt;
     if (res.confirmed) {
-      console.log(`[whatsapp proxy] send_completed messageId=${res.messageId || 'unknown'} elapsedMs=${elapsedMs}`);
+      console.log(
+        `[whatsapp proxy] send_completed messageId=${res.messageId || 'unknown'} resumed=${Boolean(res.resumed)} elapsedMs=${elapsedMs}`
+      );
       return {
         confirmed: true,
         status: 'sent',
+        resumed: Boolean(res.resumed),
         messageId: res.messageId,
         recipient: res.recipient,
         sentAt: res.sentAt || new Date().toISOString(),
@@ -646,6 +653,7 @@ export async function sendWhatsAppMessage(
     return {
       confirmed: false,
       status,
+      resuming: Boolean(res.resuming),
       error: res.error || 'Delivery could not be confirmed by the WhatsApp Web worker.',
     };
   } catch (err) {
@@ -653,7 +661,8 @@ export async function sendWhatsAppMessage(
     const message = err instanceof Error ? err.message : String(err);
     const notSent = message.toLowerCase().includes('message was not sent');
     const isDeferred409 =
-      /\bHTTP 409\b/.test(message) && /restarting|not connected|still finishing|not ready/i.test(message);
+      /\bHTTP 409\b/.test(message) && /restarting|not connected|still finishing|not ready|resuming|qr re-linking/i.test(message);
+    const isResuming = /\bHTTP 409\b/.test(message) && /resuming saved whatsapp session/i.test(message);
     const isTimeout = !notSent && (message.toLowerCase().includes('abort') || message.toLowerCase().includes('timed out'));
     if (isDeferred409) {
       console.warn(`[whatsapp proxy] send_deferred_409 elapsedMs=${elapsedMs}: ${message}`);
@@ -663,6 +672,7 @@ export async function sendWhatsAppMessage(
     return {
       confirmed: false,
       status: isTimeout ? 'unknown' : 'failed',
+      resuming: isResuming,
       error: isTimeout
         ? 'Request timed out waiting for WhatsApp Web send confirmation. Delivery status is unknown — check your chat before resending to avoid duplicates.'
         : message,

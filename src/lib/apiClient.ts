@@ -1,8 +1,10 @@
 import type {
+  AdminAccessStatus,
   AIClassificationResult,
   EmailAttachmentMeta,
   HealthStatus,
   ParsedGmailMessage,
+  WhatsAppAdminDiagnosticsReport,
   WhatsAppLiveState,
 } from '../types/app';
 
@@ -158,13 +160,15 @@ async function postWhatsAppSend(
 ): Promise<{
   confirmed: boolean;
   status: 'sent' | 'failed' | 'unknown';
+  resumed?: boolean;
+  resuming?: boolean;
   messageId?: string;
   recipient?: string;
   sentAt?: string;
   error?: string;
 }> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 90000);
+  const timer = window.setTimeout(() => controller.abort(), 110000);
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -179,6 +183,8 @@ async function postWhatsAppSend(
     const data = (await res.json().catch(() => ({}))) as {
       confirmed?: boolean;
       status?: 'sent' | 'failed' | 'unknown';
+      resumed?: boolean;
+      resuming?: boolean;
       messageId?: string;
       recipient?: string;
       sentAt?: string;
@@ -191,6 +197,8 @@ async function postWhatsAppSend(
     return {
       confirmed: Boolean(data.confirmed),
       status: data.status || (data.confirmed ? 'sent' : 'failed'),
+      resumed: Boolean(data.resumed),
+      resuming: Boolean(data.resuming),
       messageId: data.messageId,
       recipient: data.recipient,
       sentAt: data.sentAt,
@@ -219,6 +227,8 @@ export async function sendWhatsAppMessageApi(
 ): Promise<{
   confirmed: boolean;
   status: 'sent' | 'failed' | 'unknown';
+  resumed?: boolean;
+  resuming?: boolean;
   messageId?: string;
   recipient?: string;
   sentAt?: string;
@@ -233,6 +243,8 @@ export async function sendTestWhatsAppApi(
 ): Promise<{
   confirmed: boolean;
   status: 'sent' | 'failed' | 'unknown';
+  resumed?: boolean;
+  resuming?: boolean;
   messageId?: string;
   recipient?: string;
   sentAt?: string;
@@ -240,6 +252,23 @@ export async function sendTestWhatsAppApi(
 }> {
   return postWhatsAppSend('/api/whatsapp/test-message', firebaseIdToken, {
     recipientPhone: recipientPhone || '',
+  });
+}
+
+export async function fetchAdminAccess(firebaseIdToken: string): Promise<AdminAccessStatus> {
+  return apiRequest('/api/admin/access', firebaseIdToken);
+}
+
+export async function fetchAdminWhatsAppDiagnostics(
+  firebaseIdToken: string,
+  options: { runNetworkProbe?: boolean; runBrowserProbe?: boolean } = {}
+): Promise<WhatsAppAdminDiagnosticsReport> {
+  return apiRequest('/api/admin/whatsapp/diagnostics', firebaseIdToken, {
+    method: 'POST',
+    body: {
+      runNetworkProbe: options.runNetworkProbe !== false,
+      runBrowserProbe: options.runBrowserProbe === true,
+    },
   });
 }
 

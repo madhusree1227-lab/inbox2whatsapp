@@ -98,3 +98,47 @@ test('retry guard blocks permanent failures and max attempts', () => {
   assert.equal(canRetryNotification('failed', false, 3, 3), false);
   assert.equal(canRetryNotification('failed', false, 1, 3), true);
 });
+
+test('evaluateNotificationEligibility applies VIP sender boost and muted domain/keyword overrides', () => {
+  const prefs = DEFAULT_USER_SETTINGS('u1').notificationPreferences;
+  const rules = {
+    vipSenders: ['ceo@acme.com'],
+    mutedDomains: ['newsletter.example.com'],
+    priorityKeywords: ['wire transfer'],
+    muteKeywords: ['weekly digest'],
+  };
+
+  // Normal email from VIP sender gets boosted to IMPORTANT WhatsApp alert
+  const vipRes = evaluateNotificationEligibility(
+    {
+      classification: 'NORMAL',
+      isSpam: false,
+      importanceScore: 30,
+      senderEmail: 'ceo@acme.com',
+      subject: 'Checking in',
+    },
+    prefs,
+    70,
+    new Date('2026-06-02T11:00:00'),
+    rules
+  );
+  assert.equal(vipRes.eligible, true);
+  assert.equal(vipRes.priority, 'IMPORTANT');
+
+  // Important email from muted domain is suppressed
+  const mutedRes = evaluateNotificationEligibility(
+    {
+      classification: 'IMPORTANT',
+      isSpam: false,
+      importanceScore: 90,
+      senderEmail: 'digest@newsletter.example.com',
+      subject: 'Weekly update',
+    },
+    prefs,
+    70,
+    new Date('2026-06-02T11:00:00'),
+    rules
+  );
+  assert.equal(mutedRes.eligible, false);
+  assert.match(mutedRes.reason, /newsletter\.example\.com/);
+});

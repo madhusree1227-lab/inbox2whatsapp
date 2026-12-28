@@ -186,6 +186,16 @@ service cloud.firestore {
         && pp.redactSensitivePreview is bool;
     }
 
+    function isValidAlertRules(ar) {
+      return ar is map
+        && ar.keys().hasAll(['vipSenders', 'mutedDomains', 'priorityKeywords', 'muteKeywords'])
+        && ar.keys().hasOnly(['vipSenders', 'mutedDomains', 'priorityKeywords', 'muteKeywords'])
+        && ar.vipSenders is list && ar.vipSenders.size() <= 25 && (ar.vipSenders.size() == 0 || isNonEmptyString(ar.vipSenders[0], 120))
+        && ar.mutedDomains is list && ar.mutedDomains.size() <= 25 && (ar.mutedDomains.size() == 0 || isNonEmptyString(ar.mutedDomains[0], 120))
+        && ar.priorityKeywords is list && ar.priorityKeywords.size() <= 25 && (ar.priorityKeywords.size() == 0 || isNonEmptyString(ar.priorityKeywords[0], 80))
+        && ar.muteKeywords is list && ar.muteKeywords.size() <= 25 && (ar.muteKeywords.size() == 0 || isNonEmptyString(ar.muteKeywords[0], 80));
+    }
+
     function isValidUserSettings(data) {
       return data.userId == request.auth.uid
         && isValidId(data.userId)
@@ -193,6 +203,7 @@ service cloud.firestore {
         && isValidSyncPreferences(data.syncPreferences)
         && isValidAiPreferences(data.aiPreferences)
         && isValidPrivacyPreferences(data.privacyPreferences)
+        && (!('alertRules' in data) || isValidAlertRules(data.alertRules))
         && (!('correctionHints' in data) || (data.correctionHints is list && data.correctionHints.size() <= 30 && (data.correctionHints.size() == 0 || isNonEmptyString(data.correctionHints[0], 240))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -358,7 +369,7 @@ service cloud.firestore {
         && isValidId(userId)
         && request.auth.uid == userId
         && incoming().keys().hasAll(['userId', 'notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'correctionHints', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'alertRules', 'correctionHints', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && isValidUserSettings(incoming());
@@ -369,7 +380,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'correctionHints', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['notificationPreferences', 'syncPreferences', 'aiPreferences', 'privacyPreferences', 'alertRules', 'correctionHints', 'updatedAt']);
       allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
     }
 

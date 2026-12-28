@@ -202,13 +202,155 @@ export interface PrivacyPreferences {
   redactSensitivePreview: boolean;
 }
 
+export interface AlertRulesPreferences {
+  vipSenders: string[];
+  mutedDomains: string[];
+  priorityKeywords: string[];
+  muteKeywords: string[];
+}
+
 export interface UserSettings {
   userId: string;
   notificationPreferences: NotificationPreferences;
   syncPreferences: SyncPreferences;
   aiPreferences: AIPreferences;
   privacyPreferences: PrivacyPreferences;
+  alertRules: AlertRulesPreferences;
   correctionHints: string[];
+}
+
+export interface AdminAccessStatus {
+  isAdmin: boolean;
+  configured: boolean;
+}
+
+export interface WhatsAppAdminDiagnosticsReport {
+  timestamp: string;
+  versions?: {
+    node?: string;
+    wwebjs?: string | null;
+    puppeteer?: string | null;
+  };
+  timeouts?: {
+    authTimeoutMs?: number;
+    protocolTimeoutMs?: number;
+    sendMessageTimeoutMs?: number;
+  };
+  capacity?: {
+    maxSessions?: number;
+    activeSessions?: number;
+    activeLaunches?: number;
+    maxConcurrentLaunches?: number;
+    estimatedPerSessionMb?: number;
+    recommendedMaxSessions?: number | null;
+    overcommitted?: boolean;
+    recommendationReason?: string | null;
+  };
+  node?: {
+    rssMb?: number;
+    heapUsedMb?: number;
+    heapTotalMb?: number;
+  };
+  cgroup?: {
+    version?: string;
+    currentMb?: number;
+    maxMb?: number | string | null;
+    anonMb?: number | null;
+    fileMb?: number | null;
+    oom?: number | null;
+    oomKill?: number | null;
+  } | null;
+  chromium?: {
+    count?: number;
+    totalRssMb?: number;
+    totalPssMb?: number | null;
+  } | null;
+  storage?: {
+    persistedProfileCount?: number;
+    activeMarkerCount?: number;
+  };
+  sessionsSummary?: Array<{
+    accountTag: string;
+    status: string;
+    restarting: boolean;
+    stable: boolean;
+    attempts: number;
+    waState: string | null;
+    failedRequestsCount: number;
+    httpErrorsCount: number;
+    lastCrashReason: string | null;
+    timings?: {
+      launchSlotWaitMs?: number | null;
+      browserAttachedMs?: number | null;
+      domContentLoadedMs?: number | null;
+      loadMs?: number | null;
+      firstQrMs?: number | null;
+      readyMs?: number | null;
+    };
+  }>;
+  networkDiagnostic?: {
+    checkedAt?: string;
+    targetUrl?: string;
+    dns?: {
+      ok: boolean;
+      hostname: string;
+      durationMs: number;
+      ipv4Count?: number | null;
+      ipv6Count?: number | null;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+    };
+    https?: {
+      ok: boolean;
+      statusCode?: number | null;
+      httpVersion?: string | null;
+      tlsProtocol?: string | null;
+      titleSnippet?: string | null;
+      challengeOrBlockDetected?: boolean;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      timingsMs?: {
+        dnsMs?: number | null;
+        connectMs?: number | null;
+        tlsMs?: number | null;
+        ttfbMs?: number | null;
+        totalMs?: number | null;
+      };
+    };
+  } | null;
+  browserDiagnostic?: {
+    ok: boolean;
+    skipped?: boolean;
+    reason?: string | null;
+    message?: string | null;
+    checkedAt?: string;
+    targetUrl?: string;
+    launchMs?: number | null;
+    domContentLoadedMs?: number | null;
+    loadMs?: number | null;
+    totalMs?: number | null;
+    pageState?: {
+      origin?: string | null;
+      readyState?: string | null;
+      titleSnippet?: string | null;
+      hasDebugVersion?: boolean;
+      waSocketState?: string | null;
+    } | null;
+    requestFailures?: Array<{
+      resourceType: string;
+      url: string;
+      errorText: string;
+    }>;
+    httpErrors?: Array<{
+      resourceType: string;
+      status: number;
+      url: string;
+    }>;
+    consoleErrorCount?: number;
+    pageErrorCount?: number;
+    lastPageError?: string | null;
+    errorMessage?: string | null;
+  } | null;
 }
 
 export interface AIClassificationResult {
@@ -249,6 +391,13 @@ export interface HealthStatus {
   timestamp: string;
 }
 
+export const DEFAULT_ALERT_RULES = (): AlertRulesPreferences => ({
+  vipSenders: [],
+  mutedDomains: [],
+  priorityKeywords: [],
+  muteKeywords: [],
+});
+
 export const DEFAULT_USER_SETTINGS = (userId: string): UserSettings => ({
   userId,
   notificationPreferences: {
@@ -281,5 +430,6 @@ export const DEFAULT_USER_SETTINGS = (userId: string): UserSettings => ({
     storeFullBody: false,
     redactSensitivePreview: true,
   },
+  alertRules: DEFAULT_ALERT_RULES(),
   correctionHints: [],
 });

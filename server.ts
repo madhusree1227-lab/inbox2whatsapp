@@ -4,6 +4,8 @@ import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import path from 'path';
 import { z } from 'zod';
 import {
+  isAdminUser,
+  parseAdminEmails,
   requireAdmin,
   requireGmailAccessToken,
   VALID_USER_ID_RE,
@@ -439,6 +441,13 @@ app.post(
 );
 
 // --- Admin-only WhatsApp Worker & Network Diagnostics ---
+app.get('/api/admin/access', verifyFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.json({
+    isAdmin: isAdminUser(req.authUser),
+    configured: parseAdminEmails().length > 0 || req.authUser?.isAdminClaim === true,
+  });
+});
+
 const adminDiagSchema = z.object({
   runNetworkProbe: z.boolean().default(true),
   runBrowserProbe: z.boolean().default(false),

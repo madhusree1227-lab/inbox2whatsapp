@@ -1,8 +1,10 @@
 import type {
   AlertPriority,
+  AlertRulesPreferences,
   EmailRecord,
   NotificationPreferences,
 } from '../types/app';
+import { evaluateAlertRules } from './alertRules';
 import { sanitizeFirestoreId, truncateText } from './emailParser';
 
 export interface PushPayloadData {
@@ -50,23 +52,34 @@ export function buildSubscriptionId(userId: string, endpoint: string): string {
 
 /**
  * Evaluates whether an email should trigger an in-app / Web Push alert and sound.
- * Spam and promotions NEVER generate alerts or sounds.
+ * Spam NEVER generates alerts or sounds; muted domains/keywords suppress alerts; VIP/priority rules boost.
  */
 export function evaluateAlertPriority(
-  email: Pick<EmailRecord, 'classification' | 'isSpam' | 'importanceScore'>,
+  email: Pick<EmailRecord, 'classification' | 'isSpam' | 'importanceScore'> &
+    Partial<Pick<EmailRecord, 'sender' | 'senderEmail' | 'subject' | 'bodyPreview' | 'aiSummary'>>,
   prefs: Pick<NotificationPreferences, 'criticalAlerts' | 'importantAlerts' | 'normalAlerts'>,
-  importanceThreshold = 60
+  importanceThreshold = 60,
+  alertRules?: Partial<AlertRulesPreferences> | null
 ): AlertEvaluationResult {
-  if (email.isSpam || email.classification === 'SPAM') {
+  const ruleEval = evaluateAlertRules(email, alertRules);
+  if (ruleEval.outcome === 'spam_blocked' || email.isSpam || email.classification === 'SPAM') {
     return { notify: false, priority: null, reason: 'spam_blocked' };
   }
-  if (email.classification === 'PROMOTIONS') {
-    return { notify: false, priority: null, reason: 'promotions_blocked' };
+  if (ruleEval.outcome === 'muted') {
+    return { notify: false, priority: null, reason: ruleEval.matchedRuleType || 'rule_muted' };
   }
   if (email.classification === 'CRITICAL') {
     return prefs.criticalAlerts
       ? { notify: true, priority: 'CRITICAL', reason: 'critical_match' }
       : { notify: false, priority: null, reason: 'critical_disabled' };
+  }
+  if (ruleEval.outcome === 'boosted') {
+    return prefs.importantAlerts || prefs.criticalAlerts
+      ? { notify: true, priority: 'IMPORTANT', reason: ruleEval.matchedRuleType || 'rule_boosted' }
+      : { notify: false, priority: null, reason: 'important_disabled' };
+  }
+  if (email.classification === 'PROMOTIONS') {
+    return { notify: false, priority: null, reason: 'promotions_blocked' };
   }
   if (email.classification === 'IMPORTANT') {
     if (!prefs.importantAlerts) {

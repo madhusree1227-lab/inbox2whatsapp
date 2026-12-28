@@ -16,6 +16,7 @@ import {
 import type { User } from 'firebase/auth';
 import {
   DEFAULT_USER_SETTINGS,
+  type AdminAccessStatus,
   type AppView,
   type CriticalSoundPreset,
   type EmailClassification,
@@ -28,6 +29,7 @@ import {
   type SoundPreset,
   type StoredPushSubscription,
   type UserSettings,
+  type WhatsAppAdminDiagnosticsReport,
   type WhatsAppLiveState,
 } from './types/app';
 import {
@@ -72,6 +74,8 @@ import {
   connectWhatsAppApi,
   disconnectWhatsAppApi,
   dispatchPushAlertApi,
+  fetchAdminAccess,
+  fetchAdminWhatsAppDiagnostics,
   fetchHealth,
   fetchWhatsAppStatus,
   fetchWhatsAppQr,
@@ -179,6 +183,10 @@ export default function App() {
   const [testingWhatsApp, setTestingWhatsApp] = useState(false);
   const [lastTestResult, setLastTestResult] = useState<WhatsAppTestResult | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [adminAccess, setAdminAccess] = useState<AdminAccessStatus | null>(null);
+  const [adminDiagnostics, setAdminDiagnostics] = useState<WhatsAppAdminDiagnosticsReport | null>(null);
+  const [adminDiagBusy, setAdminDiagBusy] = useState(false);
+  const [adminDiagError, setAdminDiagError] = useState<string | null>(null);
   const [reanalyzingId, setReanalyzingId] = useState<string | null>(null);
   const [sendingAlertId, setSendingAlertId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -443,7 +451,7 @@ export default function App() {
     const promise = (async () => {
       const idToken = await signedInUser.getIdToken();
       await upsertUserProfile(signedInUser);
-      const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa] =
+      const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa, adminStatus] =
         await Promise.all([
           loadUserSettings(signedInUser.uid),
           loadGmailConnection(signedInUser.uid),
@@ -452,6 +460,7 @@ export default function App() {
           loadInAppAlerts(signedInUser.uid, 150).catch(() => []),
           loadPushSubscriptions(signedInUser.uid).catch(() => []),
           fetchWhatsAppStatus(idToken).catch(() => null),
+          fetchAdminAccess(idToken).catch(() => ({ isAdmin: false, configured: false })),
         ]);
       setSettings(loadedSettings);
       setGmailMeta(loadedGmail);
@@ -460,6 +469,7 @@ export default function App() {
       setAlerts(loadedAlerts);
       setPushSubs(loadedSubs);
       if (liveWa) setWhatsAppState(liveWa);
+      setAdminAccess(adminStatus);
 
       setPushCaps(detectBrowserPushCapabilities());
       const activeBrowserSub = await getActiveBrowserPushSubscription();
@@ -495,6 +505,9 @@ export default function App() {
     setLastTestResult(null);
     setSelectedEmail(null);
     setSettings(null);
+    setAdminAccess(null);
+    setAdminDiagnostics(null);
+    setAdminDiagError(null);
     setActiveView('dashboard');
   }, []);
 
@@ -710,19 +723,29 @@ export default function App() {
         const check = evaluateNotificationEligibility(
           email,
           activeSettings.notificationPreferences,
-          activeSettings.aiPreferences.importanceThreshold
+          activeSettings.aiPreferences.importanceThreshold,
+          new Date(),
+          activeSettings.alertRules
         );
         if (!check.eligible || !check.priority) return;
-        if (whatsappState?.status !== 'connected') return;
+        const canSendOrResume =
+          whatsappState?.status === 'connected' ||
+          Boolean(whatsappState?.hibernated || whatsappState?.hasPersistedSession);
+        if (!canSendOrResume) return;
       } else {
         const live = await loadLiveWhatsAppWithQr(token).catch(() => null);
         if (live) setWhatsAppState(live);
-        if (live?.status !== 'connected') {
+        const canSendOrResume =
+          live?.status === 'connected' || Boolean(live?.hibernated || live?.hasPersistedSession);
+        if (!canSendOrResume) {
           showToast(
             'info',
-            live?.message || 'WhatsApp is not connected yet. Wait for it to reconnect before sending.'
+            live?.message || 'WhatsApp is not connected yet. Connect your personal WhatsApp in Settings first.'
           );
           return;
+        }
+        if (live?.status !== 'connected') {
+          showToast('info', 'Resuming your saved WhatsApp session to send alert...');
         }
       }
 
@@ -779,6 +802,12 @@ export default function App() {
         return [finalRecord, ...filtered];
       });
 
+      if (sendResult.resumed || (sendResult.confirmed && whatsappState?.status !== 'connected')) {
+        loadLiveWhatsAppWithQr(token)
+          .then(setWhatsAppState)
+          .catch(() => {});
+      }
+
       if (
         shouldPlayWhatsAppAlertSound({
           confirmed: sendResult.confirmed,
@@ -798,13 +827,24 @@ export default function App() {
 
       if (forceSend) {
         if (sendResult.confirmed) {
-          showToast('success', 'WhatsApp alert confirmed sent.');
+          showToast(
+            'success',
+            sendResult.resumed ? 'Saved WhatsApp session resumed and alert confirmed sent.' : 'WhatsApp alert confirmed sent.'
+          );
         } else {
           showToast('error', sendResult.error || 'WhatsApp alert could not be sent.');
         }
       }
     },
-    [loadLiveWhatsAppWithQr, notifications, showToast, whatsappState?.status]
+    [
+      loadLiveWhatsAppWithQr,
+      notifications,
+      showToast,
+      whatsappState?.accountPhone,
+      whatsappState?.hasPersistedSession,
+      whatsappState?.hibernated,
+      whatsappState?.status,
+    ]
   );
 
   const cleanupExpiredPushEndpoints = useCallback(
@@ -834,7 +874,8 @@ export default function App() {
       const evaluation = evaluateAlertPriority(
         email,
         activeSettings.notificationPreferences,
-        activeSettings.aiPreferences.importanceThreshold
+        activeSettings.aiPreferences.importanceThreshold,
+        activeSettings.alertRules
       );
       if (!evaluation.notify || !evaluation.priority) return;
 
@@ -1329,12 +1370,16 @@ export default function App() {
       const idToken = await requireIdToken();
       const live = await loadLiveWhatsAppWithQr(idToken).catch(() => null);
       if (live) setWhatsAppState(live);
-      if (live?.status !== 'connected') {
+      const canAttemptAutoResume = Boolean(live?.hibernated || live?.hasPersistedSession);
+      if (live?.status !== 'connected' && !canAttemptAutoResume) {
         showToast(
           'info',
           live?.message || 'WhatsApp is not connected yet. Wait for it to reconnect before retrying.'
         );
         return;
+      }
+      if (canAttemptAutoResume && live?.status !== 'connected') {
+        showToast('info', 'Resuming your saved WhatsApp session before retrying...');
       }
       const normalizedRetryTarget = normalizeRecipientPhone(notif.whatsappRecipient);
       const ownRetryDigits = normalizeRecipientPhone(live?.accountPhone || whatsappState?.accountPhone);
@@ -1375,8 +1420,19 @@ export default function App() {
           forceReplay: true,
         });
       }
-      showToast(result.confirmed ? 'success' : 'error', result.confirmed ? 'Retry confirmed sent.' : result.error || 'Retry failed.');
-      if (!result.confirmed && /restarting|not connected|disconnected/i.test(result.error || '')) {
+      showToast(
+        result.confirmed ? 'success' : result.resuming ? 'info' : 'error',
+        result.confirmed
+          ? result.resumed
+            ? 'Saved WhatsApp session auto-resumed and retry confirmed sent.'
+            : 'Retry confirmed sent.'
+          : result.error || 'Retry failed.'
+      );
+      if (
+        result.resumed ||
+        (result.confirmed && live?.status !== 'connected') ||
+        (!result.confirmed && /restarting|not connected|disconnected|resuming/i.test(result.error || ''))
+      ) {
         loadLiveWhatsAppWithQr(idToken)
           .then(setWhatsAppState)
           .catch(() => {});
@@ -1476,14 +1532,19 @@ export default function App() {
 
     const live = await loadLiveWhatsAppWithQr(idToken).catch(() => null);
     if (live) setWhatsAppState(live);
-    if (live?.status !== 'connected') {
+    const canSendOrResume =
+      live?.status === 'connected' || Boolean(live?.hibernated || live?.hasPersistedSession);
+    if (!canSendOrResume) {
       showToast(
         'info',
-        live?.message || 'WhatsApp is not connected yet. Open Settings to connect or wait for restart.'
+        live?.message || 'WhatsApp is not connected yet. Open Settings to connect before testing.'
       );
       return;
     }
-    const ownAccountDigits = normalizeRecipientPhone(live.accountPhone);
+    if (live?.status !== 'connected') {
+      showToast('info', 'Resuming your saved WhatsApp session for test delivery...');
+    }
+    const ownAccountDigits = normalizeRecipientPhone(live?.accountPhone);
     const effectiveTestRecipient =
       phoneCheck.normalized && ownAccountDigits && phoneCheck.normalized === ownAccountDigits
         ? ''
@@ -1494,6 +1555,11 @@ export default function App() {
     try {
       const result = await sendTestWhatsAppApi(idToken, effectiveTestRecipient);
       setLastTestResult(result);
+      if (result.resumed || (result.confirmed && live?.status !== 'connected')) {
+        loadLiveWhatsAppWithQr(idToken)
+          .then(setWhatsAppState)
+          .catch(() => {});
+      }
       if (result.confirmed) {
         const activePrefs = (settings || DEFAULT_USER_SETTINGS(user.uid)).notificationPreferences;
         if (
@@ -1507,7 +1573,7 @@ export default function App() {
         showToast(
           'success',
           result.messageId
-            ? `Test alert confirmed sent (ID: ${result.messageId.slice(-12)}).`
+            ? `${result.resumed ? 'Session resumed — test' : 'Test'} alert confirmed sent (ID: ${result.messageId.slice(-12)}).`
             : 'Test alert confirmed sent to your personal WhatsApp!'
         );
       } else {
@@ -1517,7 +1583,7 @@ export default function App() {
             ? 'Delivery status is unknown. Check your WhatsApp chat before retrying.'
             : 'Test message could not be sent.');
         showToast('error', errText);
-        if (/restarting|not connected|disconnected/i.test(errText)) {
+        if (/restarting|not connected|disconnected|resuming/i.test(errText)) {
           loadLiveWhatsAppWithQr(idToken)
             .then(setWhatsAppState)
             .catch(() => {});
@@ -1529,6 +1595,35 @@ export default function App() {
       setTestingWhatsApp(false);
     }
   };
+
+  const handleRunAdminDiagnostics = useCallback(
+    async (runBrowserProbe: boolean) => {
+      if (!user?.emailVerified || !adminAccess?.isAdmin) return;
+      setAdminDiagBusy(true);
+      setAdminDiagError(null);
+      try {
+        const idToken = await requireIdToken();
+        const report = await fetchAdminWhatsAppDiagnostics(idToken, {
+          runNetworkProbe: true,
+          runBrowserProbe,
+        });
+        setAdminDiagnostics(report);
+        showToast(
+          'success',
+          runBrowserProbe
+            ? 'Worker network and Chromium diagnostics completed.'
+            : 'Worker network and capacity diagnostics updated.'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to run admin diagnostics.';
+        setAdminDiagError(msg);
+        handleApiFailure(err, msg);
+      } finally {
+        setAdminDiagBusy(false);
+      }
+    },
+    [adminAccess?.isAdmin, handleApiFailure, requireIdToken, showToast, user?.emailVerified]
+  );
 
   const handleSaveSettings = async (next: UserSettings) => {
     const phoneCheck = validateRecipientPhone(next.notificationPreferences.recipientPhone);
@@ -2158,7 +2253,7 @@ export default function App() {
                 onRetry={handleRetryNotification}
                 onTestWhatsApp={handleTestWhatsApp}
                 testingWhatsApp={testingWhatsApp}
-                whatsappConnected={whatsappState?.status === 'connected'}
+                whatsappConnected={whatsappState?.status === 'connected' || Boolean(whatsappState?.hasPersistedSession)}
                 onOpenAlertEmail={handleOpenAlertEmail}
                 onMarkAlertRead={handleMarkAlertRead}
                 onMarkAllAlertsRead={handleMarkAllAlertsRead}
@@ -2200,6 +2295,11 @@ export default function App() {
                 onRefreshPushStatus={handleRefreshPushStatus}
                 onTestPush={handleTestPush}
                 onTestSound={handleTestSound}
+                isAdmin={Boolean(adminAccess?.isAdmin)}
+                adminDiagnostics={adminDiagnostics}
+                adminDiagBusy={adminDiagBusy}
+                adminDiagError={adminDiagError}
+                onRunAdminDiagnostics={(options) => handleRunAdminDiagnostics(options.probeBrowser)}
                 onDeleteAllData={handleDeleteAllData}
                 onLogout={handleLogout}
               />
