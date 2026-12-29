@@ -26,7 +26,29 @@ import {
 } from '../types/app';
 import { sanitizeAlertRules } from '../utils/alertRules';
 import { sanitizeFirestoreId, truncateText } from '../utils/emailParser';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  db,
+  ensureFirestoreOnline,
+  handleFirestoreError,
+  isFirestoreOfflineError,
+  OperationType,
+} from './firebase';
+
+async function retryOnOffline<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !isFirestoreOfflineError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      await ensureFirestoreOnline();
+      await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 400 : 900));
+    }
+  }
+}
 
 function safeUserId(uid: string): string {
   return sanitizeFirestoreId(uid);
@@ -71,7 +93,7 @@ export async function upsertUserProfile(user: User): Promise<void> {
     const email = truncateText(user.email || 'unknown@invalid', 254);
     const photoUrl = truncateText(user.photoURL || '', 1000);
     try {
-      const existing = await getDoc(ref);
+      const existing = await retryOnOffline(() => getDoc(ref));
       if (!existing.exists()) {
         op = OperationType.CREATE;
         try {
@@ -121,7 +143,7 @@ export async function loadUserSettings(userId: string): Promise<UserSettings> {
     const ref = doc(db, 'user_settings', uid);
     let op: OperationType = OperationType.GET;
     try {
-      let snap = await getDoc(ref);
+      let snap = await retryOnOffline(() => getDoc(ref));
       if (!snap.exists()) {
         const defaults = DEFAULT_USER_SETTINGS(uid);
         op = OperationType.CREATE;
@@ -248,7 +270,7 @@ export async function loadGmailConnection(userId: string): Promise<GmailConnecti
   const uid = safeUserId(userId);
   const path = `gmail_connections/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'gmail_connections', uid));
+    const snap = await retryOnOffline(() => getDoc(doc(db, 'gmail_connections', uid)));
     if (!snap.exists()) return null;
     const data = snap.data() as Partial<GmailConnectionMeta>;
     return {
@@ -349,7 +371,7 @@ export async function loadEmails(userId: string, maxRows = 150): Promise<EmailRe
   const path = 'emails';
   try {
     const q = query(collection(db, path), where('userId', '==', uid), limit(maxRows));
-    const snap = await getDocs(q);
+    const snap = await retryOnOffline(() => getDocs(q));
     const list = snap.docs.map((d) => d.data() as EmailRecord);
     return list.sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime());
   } catch (err) {
@@ -357,7 +379,10 @@ export async function loadEmails(userId: string, maxRows = 150): Promise<EmailRe
   }
 }
 
-export async function saveEmailRecord(record: EmailRecord): Promise<void> {
+export async function saveEmailRecord(
+  record: EmailRecord,
+  options?: { knownExists?: boolean }
+): Promise<void> {
   const emailId = safeUserId(record.emailId);
   const path = `emails/${emailId}`;
   const ref = doc(db, 'emails', emailId);
@@ -366,63 +391,96 @@ export async function saveEmailRecord(record: EmailRecord): Promise<void> {
   const safeUrgency = ['critical', 'high', 'medium', 'low', 'none'].includes(record.urgency)
     ? record.urgency
     : 'low';
+  const createPayload = {
+    emailId,
+    userId: safeUserId(record.userId),
+    gmailMessageId: truncateText(record.gmailMessageId, 128),
+    threadId: truncateText(record.threadId, 128),
+    sender: truncateText(record.sender, 200),
+    senderEmail: truncateText(record.senderEmail, 254),
+    recipient: truncateText(record.recipient, 500),
+    subject: truncateText(record.subject, 500),
+    bodyPreview: truncateText(record.bodyPreview, 600),
+    bodyText: truncateText(record.bodyText, 20000),
+    receivedAt: truncateText(record.receivedAt, 64),
+    classification: record.classification,
+    userCorrected: Boolean(record.userCorrected),
+    importanceScore: safeScore(record.importanceScore),
+    urgency: safeUrgency,
+    aiSummary: truncateText(record.aiSummary, 1000),
+    reason: truncateText(record.reason, 1000),
+    actionRequired: truncateText(record.actionRequired, 500),
+    deadline: truncateText(record.deadline, 160),
+    isSpam: Boolean(record.isSpam),
+    spamScore: safeScore(record.spamScore),
+    spamSignals: (record.spamSignals || []).slice(0, 15).map((s) => truncateText(s, 220)),
+    attachments: (record.attachments || []).slice(0, 20).map((a) => ({
+      filename: truncateText(a.filename, 160),
+      mimeType: truncateText(a.mimeType, 100),
+      size: Number.isFinite(a.size) ? Math.max(0, Math.round(a.size)) : 0,
+      risky: Boolean(a.risky),
+      ...(a.riskReason ? { riskReason: truncateText(a.riskReason, 160) } : {}),
+    })),
+    aiStatus: record.aiStatus,
+    processedAt: truncateText(record.processedAt, 64),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  const updatePayload = {
+    classification: record.classification,
+    importanceScore: safeScore(record.importanceScore),
+    urgency: safeUrgency,
+    aiSummary: truncateText(record.aiSummary, 1000),
+    reason: truncateText(record.reason, 1000),
+    actionRequired: truncateText(record.actionRequired, 500),
+    deadline: truncateText(record.deadline, 160),
+    isSpam: Boolean(record.isSpam),
+    spamScore: safeScore(record.spamScore),
+    spamSignals: (record.spamSignals || []).slice(0, 15).map((s) => truncateText(s, 220)),
+    aiStatus: record.aiStatus,
+    processedAt: truncateText(record.processedAt, 64),
+    updatedAt: serverTimestamp(),
+  };
+
   let op: OperationType = OperationType.GET;
   try {
-    const snap = await getDoc(ref);
+    if (options?.knownExists === true) {
+      op = OperationType.UPDATE;
+      await retryOnOffline(() => updateDoc(ref, updatePayload));
+      return;
+    }
+
+    if (options?.knownExists === false) {
+      op = OperationType.CREATE;
+      try {
+        await retryOnOffline(() => setDoc(ref, createPayload));
+        return;
+      } catch (createErr) {
+        if (isCreateRaceError(createErr)) {
+          op = OperationType.UPDATE;
+          await retryOnOffline(() => updateDoc(ref, updatePayload));
+          return;
+        }
+        throw createErr;
+      }
+    }
+
+    const snap = await retryOnOffline(() => getDoc(ref));
     if (!snap.exists()) {
       op = OperationType.CREATE;
-      await setDoc(ref, {
-        emailId,
-        userId: safeUserId(record.userId),
-        gmailMessageId: truncateText(record.gmailMessageId, 128),
-        threadId: truncateText(record.threadId, 128),
-        sender: truncateText(record.sender, 200),
-        senderEmail: truncateText(record.senderEmail, 254),
-        recipient: truncateText(record.recipient, 500),
-        subject: truncateText(record.subject, 500),
-        bodyPreview: truncateText(record.bodyPreview, 600),
-        bodyText: truncateText(record.bodyText, 20000),
-        receivedAt: truncateText(record.receivedAt, 64),
-        classification: record.classification,
-        userCorrected: Boolean(record.userCorrected),
-        importanceScore: safeScore(record.importanceScore),
-        urgency: safeUrgency,
-        aiSummary: truncateText(record.aiSummary, 1000),
-        reason: truncateText(record.reason, 1000),
-        actionRequired: truncateText(record.actionRequired, 500),
-        deadline: truncateText(record.deadline, 160),
-        isSpam: Boolean(record.isSpam),
-        spamScore: safeScore(record.spamScore),
-        spamSignals: (record.spamSignals || []).slice(0, 15).map((s) => truncateText(s, 220)),
-        attachments: (record.attachments || []).slice(0, 20).map((a) => ({
-          filename: truncateText(a.filename, 160),
-          mimeType: truncateText(a.mimeType, 100),
-          size: Number.isFinite(a.size) ? Math.max(0, Math.round(a.size)) : 0,
-          risky: Boolean(a.risky),
-          ...(a.riskReason ? { riskReason: truncateText(a.riskReason, 160) } : {}),
-        })),
-        aiStatus: record.aiStatus,
-        processedAt: truncateText(record.processedAt, 64),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await retryOnOffline(() => setDoc(ref, createPayload));
+      } catch (createErr) {
+        if (isCreateRaceError(createErr)) {
+          op = OperationType.UPDATE;
+          await retryOnOffline(() => updateDoc(ref, updatePayload));
+          return;
+        }
+        throw createErr;
+      }
     } else {
       op = OperationType.UPDATE;
-      await updateDoc(ref, {
-        classification: record.classification,
-        importanceScore: safeScore(record.importanceScore),
-        urgency: safeUrgency,
-        aiSummary: truncateText(record.aiSummary, 1000),
-        reason: truncateText(record.reason, 1000),
-        actionRequired: truncateText(record.actionRequired, 500),
-        deadline: truncateText(record.deadline, 160),
-        isSpam: Boolean(record.isSpam),
-        spamScore: safeScore(record.spamScore),
-        spamSignals: (record.spamSignals || []).slice(0, 15).map((s) => truncateText(s, 220)),
-        aiStatus: record.aiStatus,
-        processedAt: truncateText(record.processedAt, 64),
-        updatedAt: serverTimestamp(),
-      });
+      await retryOnOffline(() => updateDoc(ref, updatePayload));
     }
   } catch (err) {
     handleFirestoreError(err, op, path);

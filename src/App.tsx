@@ -1096,7 +1096,8 @@ export default function App() {
         }
 
         try {
-          await saveEmailRecord(record);
+          const knownExists = emails.some((existing) => existing.emailId === emailId);
+          await saveEmailRecord(record, { knownExists });
           newlySaved.push(record);
         } catch (writeErr) {
           failedWrites += 1;
@@ -1355,7 +1356,7 @@ export default function App() {
         aiStatus: 'analyzed',
         processedAt: new Date().toISOString(),
       };
-      await saveEmailRecord(updated);
+      await saveEmailRecord(updated, { knownExists: true });
       setEmails((prev) => prev.map((e) => (e.emailId === email.emailId ? updated : e)));
       setSelectedEmail(updated);
       showToast('success', `Re-analyzed as ${result.classification}.`);
