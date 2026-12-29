@@ -28,27 +28,10 @@ import { sanitizeAlertRules } from '../utils/alertRules';
 import { sanitizeFirestoreId, truncateText } from '../utils/emailParser';
 import {
   db,
-  ensureFirestoreOnline,
   handleFirestoreError,
-  isFirestoreOfflineError,
   OperationType,
+  retryOnOffline,
 } from './firebase';
-
-async function retryOnOffline<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let attempt = 0;
-  for (;;) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (attempt >= maxRetries || !isFirestoreOfflineError(err)) {
-        throw err;
-      }
-      attempt += 1;
-      await ensureFirestoreOnline();
-      await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 400 : 900));
-    }
-  }
-}
 
 function safeUserId(uid: string): string {
   return sanitizeFirestoreId(uid);
@@ -203,7 +186,7 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
     const ref = doc(db, 'user_settings', uid);
     let op: OperationType = OperationType.GET;
     try {
-      const snap = await getDoc(ref);
+      const snap = await retryOnOffline(() => getDoc(ref));
       const payload = {
         notificationPreferences: {
           criticalAlerts: Boolean(settings.notificationPreferences.criticalAlerts),
@@ -251,14 +234,16 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
 
       if (!snap.exists()) {
         op = OperationType.CREATE;
-        await setDoc(ref, {
-          userId: uid,
-          ...payload,
-          createdAt: serverTimestamp(),
-        });
+        await retryOnOffline(() =>
+          setDoc(ref, {
+            userId: uid,
+            ...payload,
+            createdAt: serverTimestamp(),
+          })
+        );
       } else {
         op = OperationType.UPDATE;
-        await updateDoc(ref, payload);
+        await retryOnOffline(() => updateDoc(ref, payload));
       }
     } catch (err) {
       handleFirestoreError(err, op, path);
@@ -293,7 +278,7 @@ export async function saveGmailConnection(meta: GmailConnectionMeta): Promise<vo
     const ref = doc(db, 'gmail_connections', uid);
     let op: OperationType = OperationType.GET;
     try {
-      const snap = await getDoc(ref);
+      const snap = await retryOnOffline(() => getDoc(ref));
       const payload = {
         gmailAddress: truncateText(meta.gmailAddress, 254),
         connectionStatus: meta.connectionStatus,
@@ -304,10 +289,10 @@ export async function saveGmailConnection(meta: GmailConnectionMeta): Promise<vo
       };
       if (!snap.exists()) {
         op = OperationType.CREATE;
-        await setDoc(ref, { userId: uid, ...payload });
+        await retryOnOffline(() => setDoc(ref, { userId: uid, ...payload }));
       } else {
         op = OperationType.UPDATE;
-        await updateDoc(ref, payload);
+        await retryOnOffline(() => updateDoc(ref, payload));
       }
     } catch (err) {
       handleFirestoreError(err, op, path);
@@ -319,7 +304,7 @@ export async function loadWhatsAppSessionMeta(userId: string): Promise<WhatsAppS
   const uid = safeUserId(userId);
   const path = `whatsapp_sessions/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'whatsapp_sessions', uid));
+    const snap = await retryOnOffline(() => getDoc(doc(db, 'whatsapp_sessions', uid)));
     if (!snap.exists()) return null;
     const data = snap.data() as Partial<WhatsAppSessionMeta>;
     return {
@@ -342,23 +327,32 @@ export async function saveWhatsAppSessionMeta(meta: WhatsAppSessionMeta): Promis
   return withDocWriteLock(path, async () => {
     const ref = doc(db, 'whatsapp_sessions', uid);
     let op: OperationType = OperationType.GET;
+    const payload = {
+      connectionStatus: meta.connectionStatus,
+      accountName: truncateText(meta.accountName, 160),
+      accountPhone: truncateText(meta.accountPhone, 64),
+      connectedAt: truncateText(meta.connectedAt, 64),
+      lastActiveAt: truncateText(meta.lastActiveAt, 64),
+      lastError: truncateText(meta.lastError, 500),
+      updatedAt: serverTimestamp(),
+    };
     try {
-      const snap = await getDoc(ref);
-      const payload = {
-        connectionStatus: meta.connectionStatus,
-        accountName: truncateText(meta.accountName, 160),
-        accountPhone: truncateText(meta.accountPhone, 64),
-        connectedAt: truncateText(meta.connectedAt, 64),
-        lastActiveAt: truncateText(meta.lastActiveAt, 64),
-        lastError: truncateText(meta.lastError, 500),
-        updatedAt: serverTimestamp(),
-      };
+      const snap = await retryOnOffline(() => getDoc(ref));
       if (!snap.exists()) {
         op = OperationType.CREATE;
-        await setDoc(ref, { userId: uid, ...payload });
+        try {
+          await retryOnOffline(() => setDoc(ref, { userId: uid, ...payload }));
+        } catch (createErr) {
+          if (isCreateRaceError(createErr)) {
+            op = OperationType.UPDATE;
+            await retryOnOffline(() => updateDoc(ref, payload));
+            return;
+          }
+          throw createErr;
+        }
       } else {
         op = OperationType.UPDATE;
-        await updateDoc(ref, payload);
+        await retryOnOffline(() => updateDoc(ref, payload));
       }
     } catch (err) {
       handleFirestoreError(err, op, path);
@@ -512,7 +506,7 @@ export async function loadNotifications(userId: string, maxRows = 150): Promise<
   const path = 'notifications';
   try {
     const q = query(collection(db, path), where('userId', '==', uid), limit(maxRows));
-    const snap = await getDocs(q);
+    const snap = await retryOnOffline(() => getDocs(q));
     const list = snap.docs.map((d) => d.data() as NotificationRecord);
     return list.sort((a, b) => {
       const ta = new Date(a.sentAt || 0).getTime();
@@ -533,41 +527,45 @@ export async function saveNotificationRecord(record: NotificationRecord): Promis
     : 0;
   let op: OperationType = OperationType.GET;
   try {
-    const snap = await getDoc(ref);
+    const snap = await retryOnOffline(() => getDoc(ref));
     if (!snap.exists()) {
       op = OperationType.CREATE;
-      await setDoc(ref, {
-        notificationId,
-        userId: safeUserId(record.userId),
-        emailId: safeUserId(record.emailId),
-        gmailMessageId: truncateText(record.gmailMessageId, 128),
-        sender: truncateText(record.sender, 200),
-        senderEmail: truncateText(record.senderEmail, 254),
-        subject: truncateText(record.subject, 500),
-        priority: record.priority,
-        aiSummary: truncateText(record.aiSummary, 1000),
-        whatsappRecipient: truncateText(record.whatsappRecipient, 64),
-        messageContent: truncateText(record.messageContent, 4000),
-        status: record.status,
-        permanentFailure: Boolean(record.permanentFailure),
-        attempts: safeAttempts,
-        errorDetails: truncateText(record.errorDetails, 500),
-        sentAt: truncateText(record.sentAt, 64),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await retryOnOffline(() =>
+        setDoc(ref, {
+          notificationId,
+          userId: safeUserId(record.userId),
+          emailId: safeUserId(record.emailId),
+          gmailMessageId: truncateText(record.gmailMessageId, 128),
+          sender: truncateText(record.sender, 200),
+          senderEmail: truncateText(record.senderEmail, 254),
+          subject: truncateText(record.subject, 500),
+          priority: record.priority,
+          aiSummary: truncateText(record.aiSummary, 1000),
+          whatsappRecipient: truncateText(record.whatsappRecipient, 64),
+          messageContent: truncateText(record.messageContent, 4000),
+          status: record.status,
+          permanentFailure: Boolean(record.permanentFailure),
+          attempts: safeAttempts,
+          errorDetails: truncateText(record.errorDetails, 500),
+          sentAt: truncateText(record.sentAt, 64),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     } else {
       const existing = snap.data() as NotificationRecord;
       if (existing.status === 'sent') return;
       op = OperationType.UPDATE;
-      await updateDoc(ref, {
-        status: record.status,
-        permanentFailure: Boolean(record.permanentFailure),
-        attempts: safeAttempts,
-        errorDetails: truncateText(record.errorDetails, 500),
-        sentAt: truncateText(record.sentAt, 64),
-        updatedAt: serverTimestamp(),
-      });
+      await retryOnOffline(() =>
+        updateDoc(ref, {
+          status: record.status,
+          permanentFailure: Boolean(record.permanentFailure),
+          attempts: safeAttempts,
+          errorDetails: truncateText(record.errorDetails, 500),
+          sentAt: truncateText(record.sentAt, 64),
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
   } catch (err) {
     handleFirestoreError(err, op, path);
@@ -579,7 +577,7 @@ export async function loadInAppAlerts(userId: string, maxRows = 150): Promise<In
   const path = 'in_app_alerts';
   try {
     const q = query(collection(db, path), where('userId', '==', uid), limit(maxRows));
-    const snap = await getDocs(q);
+    const snap = await retryOnOffline(() => getDocs(q));
     const list = snap.docs.map((d) => d.data() as InAppAlertRecord);
     return list.sort((a, b) => new Date(b.receivedAt || 0).getTime() - new Date(a.receivedAt || 0).getTime());
   } catch (err) {
@@ -593,31 +591,35 @@ export async function saveInAppAlert(record: InAppAlertRecord): Promise<void> {
   const ref = doc(db, 'in_app_alerts', alertId);
   let op: OperationType = OperationType.GET;
   try {
-    const snap = await getDoc(ref);
+    const snap = await retryOnOffline(() => getDoc(ref));
     if (!snap.exists()) {
       op = OperationType.CREATE;
-      await setDoc(ref, {
-        alertId,
-        userId: safeUserId(record.userId),
-        emailId: safeUserId(record.emailId),
-        gmailMessageId: truncateText(record.gmailMessageId, 128),
-        sender: truncateText(record.sender, 200),
-        senderEmail: truncateText(record.senderEmail, 254),
-        subject: truncateText(record.subject, 500),
-        priority: record.priority,
-        preview: truncateText(record.preview, 400),
-        receivedAt: truncateText(record.receivedAt, 64),
-        read: Boolean(record.read),
-        pushStatus: record.pushStatus,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await retryOnOffline(() =>
+        setDoc(ref, {
+          alertId,
+          userId: safeUserId(record.userId),
+          emailId: safeUserId(record.emailId),
+          gmailMessageId: truncateText(record.gmailMessageId, 128),
+          sender: truncateText(record.sender, 200),
+          senderEmail: truncateText(record.senderEmail, 254),
+          subject: truncateText(record.subject, 500),
+          priority: record.priority,
+          preview: truncateText(record.preview, 400),
+          receivedAt: truncateText(record.receivedAt, 64),
+          read: Boolean(record.read),
+          pushStatus: record.pushStatus,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     } else {
       op = OperationType.UPDATE;
-      await updateDoc(ref, {
-        pushStatus: record.pushStatus,
-        updatedAt: serverTimestamp(),
-      });
+      await retryOnOffline(() =>
+        updateDoc(ref, {
+          pushStatus: record.pushStatus,
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
   } catch (err) {
     handleFirestoreError(err, op, path);
@@ -657,7 +659,9 @@ export async function markAllInAppAlertsRead(userId: string, alertIds: string[])
 export async function clearAllInAppAlerts(userId: string): Promise<void> {
   const uid = safeUserId(userId);
   try {
-    const snap = await getDocs(query(collection(db, 'in_app_alerts'), where('userId', '==', uid), limit(200)));
+    const snap = await retryOnOffline(() =>
+      getDocs(query(collection(db, 'in_app_alerts'), where('userId', '==', uid), limit(200)))
+    );
     if (snap.empty) return;
     const batch = writeBatch(db);
     for (const d of snap.docs) batch.delete(d.ref);
@@ -672,7 +676,7 @@ export async function loadPushSubscriptions(userId: string): Promise<StoredPushS
   const path = 'push_subscriptions';
   try {
     const q = query(collection(db, path), where('userId', '==', uid), limit(20));
-    const snap = await getDocs(q);
+    const snap = await retryOnOffline(() => getDocs(q));
     return snap.docs.map((d) => d.data() as StoredPushSubscription).filter((s) => s.active !== false);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
@@ -685,7 +689,7 @@ export async function savePushSubscription(sub: StoredPushSubscription): Promise
   const ref = doc(db, 'push_subscriptions', subscriptionId);
   let op: OperationType = OperationType.GET;
   try {
-    const snap = await getDoc(ref);
+    const snap = await retryOnOffline(() => getDoc(ref));
     const payload = {
       endpoint: truncateText(sub.endpoint, 2048),
       keys: {
@@ -698,15 +702,17 @@ export async function savePushSubscription(sub: StoredPushSubscription): Promise
     };
     if (!snap.exists()) {
       op = OperationType.CREATE;
-      await setDoc(ref, {
-        subscriptionId,
-        userId: safeUserId(sub.userId),
-        ...payload,
-        createdAt: serverTimestamp(),
-      });
+      await retryOnOffline(() =>
+        setDoc(ref, {
+          subscriptionId,
+          userId: safeUserId(sub.userId),
+          ...payload,
+          createdAt: serverTimestamp(),
+        })
+      );
     } else {
       op = OperationType.UPDATE;
-      await updateDoc(ref, payload);
+      await retryOnOffline(() => updateDoc(ref, payload));
     }
   } catch (err) {
     handleFirestoreError(err, op, path);
@@ -727,10 +733,10 @@ export async function deleteAllUserData(userId: string): Promise<void> {
   const uid = safeUserId(userId);
   try {
     const [emailSnap, notifSnap, alertSnap, subSnap] = await Promise.all([
-      getDocs(query(collection(db, 'emails'), where('userId', '==', uid), limit(200))),
-      getDocs(query(collection(db, 'notifications'), where('userId', '==', uid), limit(200))),
-      getDocs(query(collection(db, 'in_app_alerts'), where('userId', '==', uid), limit(200))),
-      getDocs(query(collection(db, 'push_subscriptions'), where('userId', '==', uid), limit(50))),
+      retryOnOffline(() => getDocs(query(collection(db, 'emails'), where('userId', '==', uid), limit(200)))),
+      retryOnOffline(() => getDocs(query(collection(db, 'notifications'), where('userId', '==', uid), limit(200)))),
+      retryOnOffline(() => getDocs(query(collection(db, 'in_app_alerts'), where('userId', '==', uid), limit(200)))),
+      retryOnOffline(() => getDocs(query(collection(db, 'push_subscriptions'), where('userId', '==', uid), limit(50)))),
     ]);
 
     const batch = writeBatch(db);

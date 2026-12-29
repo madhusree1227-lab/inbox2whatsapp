@@ -46,7 +46,7 @@ import {
   type EmployeeRecipientInput,
 } from '../utils/employeeRecipients';
 import { sanitizeFirestoreId, truncateText } from '../utils/emailParser';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, OperationType, retryOnOffline } from './firebase';
 
 function tsToIso(val: unknown): string {
   if (!val) return '';
@@ -75,7 +75,7 @@ export async function loadUserCompanyMemberships(userId: string): Promise<UserCo
   const path = 'user_company_memberships';
   try {
     const q = query(collection(db, path), where('userId', '==', uid), limit(20));
-    const snap = await getDocs(q);
+    const snap = await retryOnOffline(() => getDocs(q));
     return snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -415,7 +415,7 @@ export async function loadPendingInvitationsForEmail(email: string): Promise<Com
   const path = 'company_invitations';
   try {
     const q = query(collection(db, path), where('email', '==', cleanEmail), limit(25));
-    const snap = await getDocs(q);
+    const snap = await retryOnOffline(() => getDocs(q));
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -533,7 +533,7 @@ export async function updateCompanyMemberAdmin(
     if (updates.role || updates.status) {
       const indexId = buildCompanyMembershipIndexId(safeUid, safeCo);
       const indexRef = doc(db, 'user_company_memberships', indexId);
-      const idxSnap = await getDoc(indexRef).catch(() => null);
+      const idxSnap = await retryOnOffline(() => getDoc(indexRef)).catch(() => null);
       if (idxSnap?.exists()) {
         await updateDoc(indexRef, {
           companyName: truncateText(companyName, 120),
@@ -580,7 +580,7 @@ export async function saveCompanyMailAlertIfNew(
   const alertId = buildCompanyAlertId(alert.gmailMessageId);
   const ref = doc(db, 'companies', safeCo, 'alerts', alertId);
   try {
-    const existing = await getDoc(ref);
+    const existing = await retryOnOffline(() => getDoc(ref));
     if (existing.exists()) {
       return { created: false, alertId };
     }
@@ -737,7 +737,7 @@ export async function saveCompanyNotificationLog(
   const logId = buildCompanyNotificationLogId(log.alertId, log.userId, log.channel);
   const ref = doc(db, 'companies', safeCo, 'notification_logs', logId);
   try {
-    const snap = await getDoc(ref);
+    const snap = await retryOnOffline(() => getDoc(ref));
     const base = {
       status: log.status,
       attempts: Math.max(0, Math.min(20, Math.round(log.attempts))),

@@ -1282,6 +1282,8 @@ export default function App() {
               connectedAt: next.connectedAt || new Date().toISOString(),
               lastActiveAt: next.lastActiveAt || new Date().toISOString(),
               lastError: '',
+            }).catch((err) => {
+              console.warn('Unable to sync WhatsApp session metadata while offline:', err);
             });
             showToast('success', 'Personal WhatsApp connected!');
           }
@@ -1478,6 +1480,8 @@ export default function App() {
         connectedAt: next.connectedAt || '',
         lastActiveAt: next.lastActiveAt || '',
         lastError: next.error || '',
+      }).catch((err) => {
+        console.warn('Unable to persist WhatsApp session metadata right now:', err);
       });
       if (next.status === 'service_unconfigured') {
         showToast('error', 'Deploy whatsapp-service/ and set WHATSAPP_SERVICE_URL to generate a live QR code.');
@@ -1523,6 +1527,8 @@ export default function App() {
         connectedAt: '',
         lastActiveAt: '',
         lastError: '',
+      }).catch((err) => {
+        console.warn('Unable to persist WhatsApp disconnect metadata right now:', err);
       });
       showToast('success', logout ? 'Logged out WhatsApp device.' : 'Disconnected WhatsApp session.');
     } catch (err) {

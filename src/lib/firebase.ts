@@ -33,7 +33,7 @@ function createResilientFirestore(): Firestore {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -61,6 +61,22 @@ export async function ensureFirestoreOnline(): Promise<void> {
     await enableNetwork(db);
   } catch {
     // Ignore transient enableNetwork errors; subsequent operation will retry/report clearly
+  }
+}
+
+export async function retryOnOffline<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !isFirestoreOfflineError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      await ensureFirestoreOnline();
+      await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 450 : 1000));
+    }
   }
 }
 
