@@ -29,7 +29,7 @@ pipeline {
                     docker run -d \
                       --name ${CONTAINER_NAME} \
                       --restart unless-stopped \
-                      --env-file /home/ec2-user/inbox2whatsapp/.env \
+                      --env-file /var/lib/jenkins/inbox2whatsapp.env \
                       -p ${PORT}:8080 \
                       -v inbox2whatsapp_sessions:/app/.wwebjs_auth \
                       ${IMAGE_NAME}:latest
