@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { EmailClassification } from '../../types/app';
 import type {
+  CompanyAcknowledgementReports,
   CompanyAlertAcknowledgement,
   CompanyDepartment,
   CompanyEmailFilterState,
@@ -24,6 +25,8 @@ import {
   canUserViewAckDetails,
   computeAcknowledgementSummary,
   filterCompanyAlerts,
+  getEmployeeAckStatus,
+  isAlertOverdue,
 } from '../../utils/companyRouting';
 import { subscribeAlertAcknowledgements } from '../../lib/companyStore';
 
@@ -34,10 +37,12 @@ interface CompanyAlertsTabProps {
   members: CompanyMember[];
   notificationLogs: CompanyNotificationLog[];
   currentMember: CompanyMember;
+  ackReports?: CompanyAcknowledgementReports;
   initialFilter?: Partial<CompanyEmailFilterState>;
   initialSelectedAlertId?: string | null;
   onMarkRead: (alert: CompanyMailAlert) => Promise<void>;
   onAcknowledge: (alert: CompanyMailAlert, note: string) => Promise<void>;
+  onRerouteAlert?: (alert: CompanyMailAlert, targetDeptId: string) => Promise<void>;
   onRetryNotifications: (alert: CompanyMailAlert) => Promise<void>;
 }
 
@@ -67,10 +72,12 @@ export function CompanyAlertsTab({
   members,
   notificationLogs,
   currentMember,
+  ackReports,
   initialFilter,
   initialSelectedAlertId,
   onMarkRead,
   onAcknowledge,
+  onRerouteAlert,
   onRetryNotifications,
 }: CompanyAlertsTabProps) {
   const [filters, setFilters] = useState<CompanyEmailFilterState>({
@@ -83,9 +90,11 @@ export function CompanyAlertsTab({
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedAlertId || null);
   const [ackNote, setAckNote] = useState('');
   const [acking, setAcking] = useState(false);
+  const [rerouting, setRerouting] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [ackRecords, setAckRecords] = useState<CompanyAlertAcknowledgement[]>([]);
   const [ackError, setAckError] = useState<string | null>(null);
+  const [showReports, setShowReports] = useState(false);
 
   useEffect(() => {
     if (initialSelectedAlertId) {
@@ -105,6 +114,21 @@ export function CompanyAlertsTab({
 
   const membersByUid = useMemo(() => new Map(members.map((m) => [m.userId, m])), [members]);
   const isCompanyAdmin = currentMember.role === 'company_admin';
+  const canViewReports = isCompanyAdmin || currentMember.role === 'team_leader';
+
+  // Scope reports so team leaders only view departments they belong to or lead
+  const scopedReports = useMemo(() => {
+    if (!ackReports) return null;
+    if (isCompanyAdmin) return ackReports;
+    const allowedDepts = new Set(currentMember.departmentIds);
+    departments.forEach((d) => {
+      if (d.leaderUserIds.includes(currentMember.userId)) allowedDepts.add(d.deptId);
+    });
+    return {
+      byDepartment: ackReports.byDepartment.filter((r) => allowedDepts.has(r.departmentId)),
+      byEmployee: ackReports.byEmployee.filter((e) => e.departmentIds.some((id) => allowedDepts.has(id))),
+    };
+  }, [ackReports, currentMember.departmentIds, currentMember.userId, departments, isCompanyAdmin]);
 
   const filtered = useMemo(
     () => filterCompanyAlerts(alerts, filters, currentMember.userId),
@@ -237,6 +261,7 @@ export function CompanyAlertsTab({
           <option value="ALL">All Ack Statuses</option>
           <option value="MY_PENDING">My Pending Acks</option>
           <option value="PENDING">Any Pending</option>
+          <option value="OVERDUE">Overdue</option>
           <option value="PARTIAL">Partially Acknowledged</option>
           <option value="ACKNOWLEDGED">Fully Acknowledged</option>
         </select>
@@ -304,13 +329,31 @@ export function CompanyAlertsTab({
                     <p className="text-[11px] text-[#64748B] truncate">{alert.sender || alert.senderEmail}</p>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
-                      <span className={`font-medium ${myAck ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
-                        {myAck
-                          ? '✓ You acknowledged'
-                          : alert.assignedUserIds.includes(currentMember.userId)
-                            ? 'Action: Pending your ack'
-                            : `${alert.acknowledgedCount}/${alert.assignedUserIds.length} ack`}
-                      </span>
+                      {(() => {
+                        const myStatus = alert.assignedUserIds.includes(currentMember.userId)
+                          ? getEmployeeAckStatus(alert, currentMember.userId)
+                          : null;
+                        const overdue = isAlertOverdue(alert);
+                        if (myStatus === 'acknowledged') {
+                          return <span className="font-medium text-[#15803D]">✓ Acknowledged</span>;
+                        }
+                        if (myStatus === 'overdue') {
+                          return <span className="font-semibold text-[#DC2626]">Overdue: Pending your ack</span>;
+                        }
+                        if (myStatus === 'pending') {
+                          return <span className="font-medium text-[#B45309]">Pending your ack</span>;
+                        }
+                        if (overdue) {
+                          return <span className="font-semibold text-[#DC2626]">Overdue ({alert.pendingCount} pending)</span>;
+                        }
+                        return (
+                          <span className="font-medium text-[#475569]">
+                            {alert.pendingCount === 0 && alert.acknowledgedCount > 0
+                              ? 'Acknowledged'
+                              : `${alert.acknowledgedCount}/${alert.assignedUserIds.length} ack`}
+                          </span>
+                        );
+                      })()}
                       <span className="text-[#64748B] tabular-nums">
                         {alert.acknowledgedCount}/{alert.assignedUserIds.length}
                       </span>
@@ -340,6 +383,31 @@ export function CompanyAlertsTab({
                   <span className="text-xs font-semibold text-[#5B21B6]">
                     Dept: {selectedAlert.departmentName || 'Unassigned'}
                   </span>
+                  {isCompanyAdmin && onRerouteAlert && departments.length > 0 && (
+                    <select
+                      aria-label="Re-route alert department"
+                      value={selectedAlert.departmentId || 'unassigned'}
+                      disabled={rerouting}
+                      onChange={async (e) => {
+                        const nextDept = e.target.value;
+                        if (nextDept === (selectedAlert.departmentId || 'unassigned')) return;
+                        setRerouting(true);
+                        try {
+                          await onRerouteAlert(selectedAlert, nextDept);
+                        } finally {
+                          setRerouting(false);
+                        }
+                      }}
+                      className="px-2 py-0.5 rounded border border-[#DDD6FE] bg-[#F5F3FF] text-[11px] font-medium text-[#5B21B6] focus:outline-none disabled:opacity-60"
+                    >
+                      {departments.filter((d) => d.active).map((d) => (
+                        <option key={d.deptId} value={d.deptId}>
+                          Move to {d.name}
+                        </option>
+                      ))}
+                      <option value="unassigned">Unassigned</option>
+                    </select>
+                  )}
                   {selectedAlert.matchedRuleName && (
                     <span className="text-[11px] text-[#64748B]">
                       Rule: {selectedAlert.matchedRuleName}
@@ -510,15 +578,25 @@ export function CompanyAlertsTab({
                       )}
                     </div>
                     <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB]/60 p-3 space-y-1.5">
-                      <p className="font-semibold text-[#92400E]">Pending ({ackSummary.pendingUsers.length})</p>
+                      <p className="font-semibold text-[#92400E]">Pending / Overdue ({ackSummary.pendingUsers.length})</p>
                       {ackSummary.pendingUsers.length === 0 ? (
                         <p className="text-[11px] text-[#15803D]">Everyone has acknowledged.</p>
                       ) : (
-                        ackSummary.pendingUsers.map((u) => (
-                          <p key={u.userId} className="text-[11px] text-[#78350F]">
-                            {u.userName}
-                          </p>
-                        ))
+                        ackSummary.pendingUsers.map((u) => {
+                          const st = getEmployeeAckStatus(selectedAlert, u.userId);
+                          return (
+                            <div key={u.userId} className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-[#78350F]">{u.userName}</span>
+                              <span
+                                className={`font-semibold uppercase text-[10px] ${
+                                  st === 'overdue' ? 'text-[#DC2626]' : 'text-[#B45309]'
+                                }`}
+                              >
+                                {st}
+                              </span>
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -528,6 +606,113 @@ export function CompanyAlertsTab({
           )}
         </div>
       </div>
+
+      {/* Department-wise & Employee-wise Acknowledgement Reports (Admins & Department Leaders) */}
+      {canViewReports && scopedReports && (
+        <section className="bg-white border border-[#E4E1EE] rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-[#0F172A]">Acknowledgement Reports</h3>
+              <p className="text-xs text-[#64748B]">
+                Individual tracking per department and employee (Pending, Acknowledged, Overdue).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowReports((prev) => !prev)}
+              className="px-3 py-1.5 rounded-lg border border-[#E4E1EE] text-xs font-medium text-[#5B21B6] hover:bg-[#F5F3FF] whitespace-nowrap"
+            >
+              {showReports ? 'Hide Reports' : 'View Reports'}
+            </button>
+          </div>
+
+          {showReports && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="border border-[#E4E1EE] rounded-lg overflow-hidden">
+                <div className="px-3.5 py-2.5 bg-[#F8F7FC] border-b border-[#E4E1EE] text-xs font-semibold text-[#0F172A]">
+                  By Department
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-left text-[#64748B] border-b border-[#F1F5F9]">
+                        <th className="px-3 py-2 font-medium">Department</th>
+                        <th className="px-2 py-2 font-medium text-right">Alerts</th>
+                        <th className="px-2 py-2 font-medium text-right">Ack</th>
+                        <th className="px-2 py-2 font-medium text-right">Pending</th>
+                        <th className="px-3 py-2 font-medium text-right">Overdue</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F1F5F9]">
+                      {scopedReports.byDepartment.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-3 py-4 text-center text-[#64748B]">
+                            No department acknowledgement data yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        scopedReports.byDepartment.map((row) => (
+                          <tr key={row.departmentId}>
+                            <td className="px-3 py-2 font-medium text-[#0F172A]">{row.departmentName}</td>
+                            <td className="px-2 py-2 text-right tabular-nums text-[#334155]">{row.totalAlerts}</td>
+                            <td className="px-2 py-2 text-right tabular-nums text-[#15803D] font-medium">{row.acknowledged}</td>
+                            <td className="px-2 py-2 text-right tabular-nums text-[#B45309] font-medium">{row.pending}</td>
+                            <td className="px-3 py-2 text-right tabular-nums text-[#DC2626] font-semibold">{row.overdue}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="border border-[#E4E1EE] rounded-lg overflow-hidden">
+                <div className="px-3.5 py-2.5 bg-[#F8F7FC] border-b border-[#E4E1EE] text-xs font-semibold text-[#0F172A]">
+                  By Employee
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-left text-[#64748B] border-b border-[#F1F5F9]">
+                        <th className="px-3 py-2 font-medium">Employee</th>
+                        <th className="px-2 py-2 font-medium text-right">Assigned</th>
+                        <th className="px-2 py-2 font-medium text-right">Ack</th>
+                        <th className="px-2 py-2 font-medium text-right">Pending</th>
+                        <th className="px-3 py-2 font-medium text-right">Overdue</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F1F5F9]">
+                      {scopedReports.byEmployee.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-3 py-4 text-center text-[#64748B]">
+                            No employee acknowledgement assignments yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        scopedReports.byEmployee.map((row) => (
+                          <tr key={row.userId}>
+                            <td className="px-3 py-2">
+                              <p className="font-medium text-[#0F172A]">{row.name}</p>
+                              <p className="text-[10px] text-[#64748B]">
+                                {row.employeeId ? `${row.employeeId} · ` : ''}
+                                {row.departmentNames.join(', ') || 'Unassigned'}
+                              </p>
+                            </td>
+                            <td className="px-2 py-2 text-right tabular-nums text-[#334155]">{row.assigned}</td>
+                            <td className="px-2 py-2 text-right tabular-nums text-[#15803D] font-medium">{row.acknowledged}</td>
+                            <td className="px-2 py-2 text-right tabular-nums text-[#B45309] font-medium">{row.pending}</td>
+                            <td className="px-3 py-2 text-right tabular-nums text-[#DC2626] font-semibold">{row.overdue}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

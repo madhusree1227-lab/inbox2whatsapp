@@ -1,5 +1,7 @@
 import type { AlertRulesPreferences, EmailClassification } from '../types/app';
 import type {
+  AcknowledgementStatus,
+  CompanyAcknowledgementReports,
   CompanyAlertAcknowledgement,
   CompanyDashboardKPIs,
   CompanyDepartment,
@@ -8,6 +10,9 @@ import type {
   CompanyMember,
   CompanyNotificationChannel,
   CompanyRoutingRule,
+  DepartmentAckReportRow,
+  EmployeeAckReportRow,
+  EmployeeWhatsAppRecipient,
 } from '../types/company';
 import {
   evaluateAlertRules,
@@ -21,6 +26,14 @@ export const MAX_DEPARTMENTS = 25;
 export const MAX_ROUTING_RULES = 50;
 export const MAX_ASSIGNED_MEMBERS_PER_ALERT = 50;
 
+export const DEFAULT_ACK_SLA_HOURS: Record<EmailClassification, number> = {
+  CRITICAL: 4,
+  IMPORTANT: 24,
+  NORMAL: 48,
+  PROMOTIONS: 0,
+  SPAM: 0,
+};
+
 export interface RouteEmailCandidate {
   gmailMessageId: string;
   sender: string;
@@ -30,6 +43,8 @@ export interface RouteEmailCandidate {
   aiSummary?: string;
   classification: EmailClassification;
   isSpam: boolean;
+  suggestedDepartmentId?: string;
+  suggestedDepartmentReason?: string;
 }
 
 export interface DepartmentRoutingDecision {
@@ -208,6 +223,15 @@ export function routeCompanyEmail(
     }
   }
 
+  // When no explicit admin rule matches, honor a valid active department suggested by Gemini AI
+  if (!chosenDept && email.suggestedDepartmentId && deptById.has(email.suggestedDepartmentId)) {
+    chosenDept = deptById.get(email.suggestedDepartmentId)!;
+    const reasonText = (email.suggestedDepartmentReason || '').trim();
+    routeReason = reasonText
+      ? `AI classified → ${chosenDept.name}: ${reasonText}`
+      : `AI classified based on subject and content → ${chosenDept.name}.`;
+  }
+
   if (!chosenDept) {
     const defaultId = options.defaultDepartmentId || '';
     if (defaultId && deptById.has(defaultId)) {
@@ -355,13 +379,185 @@ export function computeAcknowledgementSummary(
   };
 }
 
+export function getAckSlaHours(priority: EmailClassification, slaHoursOverride?: number): number {
+  if (typeof slaHoursOverride === 'number' && Number.isFinite(slaHoursOverride) && slaHoursOverride >= 0) {
+    return slaHoursOverride;
+  }
+  return DEFAULT_ACK_SLA_HOURS[priority] ?? 24;
+}
+
+/**
+ * Computes individual employee acknowledgement status strictly from explicit acknowledgement records.
+ * Returns 'acknowledged' only if THAT specific userId is in acknowledgedUserIds.
+ * Otherwise returns 'overdue' once past the SLA window, or 'pending'.
+ */
+export function getEmployeeAckStatus(
+  alert: Pick<CompanyMailAlert, 'receivedAt' | 'priority' | 'acknowledgedUserIds' | 'isSpam'>,
+  userId: string,
+  nowMs: number = Date.now(),
+  slaHoursOverride?: number
+): AcknowledgementStatus {
+  if (alert.acknowledgedUserIds?.includes(userId)) {
+    return 'acknowledged';
+  }
+  if (alert.isSpam || alert.priority === 'SPAM' || alert.priority === 'PROMOTIONS') {
+    return 'pending';
+  }
+  const slaHours = getAckSlaHours(alert.priority, slaHoursOverride);
+  if (slaHours <= 0) return 'pending';
+  const receivedMs = new Date(alert.receivedAt).getTime();
+  if (!Number.isFinite(receivedMs)) return 'pending';
+  return nowMs - receivedMs > slaHours * 60 * 60 * 1000 ? 'overdue' : 'pending';
+}
+
+export function isAlertOverdue(
+  alert: Pick<CompanyMailAlert, 'receivedAt' | 'priority' | 'assignedUserIds' | 'acknowledgedUserIds' | 'isSpam'>,
+  nowMs: number = Date.now(),
+  slaHoursOverride?: number
+): boolean {
+  if (alert.isSpam || alert.priority === 'SPAM' || alert.priority === 'PROMOTIONS') {
+    return false;
+  }
+  const assigned = alert.assignedUserIds || [];
+  if (assigned.length === 0) return false;
+  return assigned.some(
+    (uid) => getEmployeeAckStatus(alert, uid, nowMs, slaHoursOverride) === 'overdue'
+  );
+}
+
+/**
+ * Aggregates department-wise and employee-wise acknowledgement reports strictly per employee.
+ * One employee's acknowledgement never marks another employee as acknowledged.
+ */
+export function computeAcknowledgementReports(
+  alerts: CompanyMailAlert[],
+  departments: CompanyDepartment[],
+  members: CompanyMember[],
+  whatsappRecipients: EmployeeWhatsAppRecipient[] = [],
+  nowMs: number = Date.now(),
+  slaHoursOverride?: number
+): CompanyAcknowledgementReports {
+  const nonSpam = alerts.filter((a) => !a.isSpam && a.priority !== 'SPAM');
+  const deptNameById = new Map(departments.map((d) => [d.deptId, d.name]));
+  const membersByUid = new Map(members.map((m) => [m.userId, m]));
+  const recipientByLinkedUid = new Map<string, EmployeeWhatsAppRecipient>();
+  for (const rec of whatsappRecipients) {
+    if (rec.linkedUserId) {
+      recipientByLinkedUid.set(rec.linkedUserId, rec);
+    }
+  }
+
+  const deptBuckets = new Map<string, DepartmentAckReportRow>();
+  for (const dept of departments) {
+    deptBuckets.set(dept.deptId, {
+      departmentId: dept.deptId,
+      departmentName: dept.name,
+      totalAlerts: 0,
+      totalAssignments: 0,
+      acknowledged: 0,
+      pending: 0,
+      overdue: 0,
+    });
+  }
+
+  const empBuckets = new Map<string, EmployeeAckReportRow>();
+  for (const member of members) {
+    const linkedRec = recipientByLinkedUid.get(member.userId);
+    const deptNames = member.departmentIds
+      .map((id) => deptNameById.get(id) || id)
+      .filter(Boolean);
+    empBuckets.set(member.userId, {
+      userId: member.userId,
+      employeeId: linkedRec?.employeeId || '',
+      name: member.displayName || member.email || member.userId,
+      departmentIds: [...member.departmentIds],
+      departmentNames: deptNames,
+      assigned: 0,
+      acknowledged: 0,
+      pending: 0,
+      overdue: 0,
+    });
+  }
+
+  for (const alert of nonSpam) {
+    const deptKey = alert.departmentId || 'unassigned';
+    const deptLabel = alert.departmentName || deptNameById.get(deptKey) || 'Unassigned';
+    if (!deptBuckets.has(deptKey)) {
+      deptBuckets.set(deptKey, {
+        departmentId: deptKey,
+        departmentName: deptLabel,
+        totalAlerts: 0,
+        totalAssignments: 0,
+        acknowledged: 0,
+        pending: 0,
+        overdue: 0,
+      });
+    }
+    const deptBucket = deptBuckets.get(deptKey)!;
+    deptBucket.totalAlerts += 1;
+
+    const uniqueAssigned = Array.from(new Set(alert.assignedUserIds || []));
+    for (const uid of uniqueAssigned) {
+      const status = getEmployeeAckStatus(alert, uid, nowMs, slaHoursOverride);
+      deptBucket.totalAssignments += 1;
+      if (status === 'acknowledged') deptBucket.acknowledged += 1;
+      else if (status === 'overdue') deptBucket.overdue += 1;
+      else deptBucket.pending += 1;
+
+      if (!empBuckets.has(uid)) {
+        const m = membersByUid.get(uid);
+        const linkedRec = recipientByLinkedUid.get(uid);
+        const deptIds = m?.departmentIds || (alert.departmentId ? [alert.departmentId] : []);
+        empBuckets.set(uid, {
+          userId: uid,
+          employeeId: linkedRec?.employeeId || '',
+          name: m?.displayName || m?.email || uid,
+          departmentIds: deptIds,
+          departmentNames: deptIds.map((id) => deptNameById.get(id) || id),
+          assigned: 0,
+          acknowledged: 0,
+          pending: 0,
+          overdue: 0,
+        });
+      }
+      const emp = empBuckets.get(uid)!;
+      emp.assigned += 1;
+      if (status === 'acknowledged') emp.acknowledged += 1;
+      else if (status === 'overdue') emp.overdue += 1;
+      else emp.pending += 1;
+    }
+  }
+
+  return {
+    byDepartment: Array.from(deptBuckets.values()).sort(
+      (a, b) => b.overdue - a.overdue || b.pending - a.pending || b.totalAlerts - a.totalAlerts
+    ),
+    byEmployee: Array.from(empBuckets.values())
+      .filter((e) => e.assigned > 0 || membersByUid.get(e.userId)?.status === 'active')
+      .sort((a, b) => b.overdue - a.overdue || b.pending - a.pending || a.name.localeCompare(b.name)),
+  };
+}
+
 export function computeCompanyDashboardKPIs(
   alerts: CompanyMailAlert[],
   departments: CompanyDepartment[],
-  currentUserId: string
+  currentUserId: string,
+  nowMs: number = Date.now(),
+  slaHoursOverride?: number
 ): CompanyDashboardKPIs {
   const nonSpam = alerts.filter((a) => !a.isSpam && a.priority !== 'SPAM');
-  const deptMap = new Map<string, { departmentId: string; departmentName: string; total: number; pending: number; urgent: number }>();
+  const deptMap = new Map<
+    string,
+    {
+      departmentId: string;
+      departmentName: string;
+      total: number;
+      pending: number;
+      acknowledged: number;
+      overdue: number;
+      urgent: number;
+    }
+  >();
 
   for (const dept of departments) {
     deptMap.set(dept.deptId, {
@@ -369,6 +565,8 @@ export function computeCompanyDashboardKPIs(
       departmentName: dept.name,
       total: 0,
       pending: 0,
+      acknowledged: 0,
+      overdue: 0,
       urgent: 0,
     });
   }
@@ -376,6 +574,7 @@ export function computeCompanyDashboardKPIs(
   let unreadEmails = 0;
   let pendingAcknowledgements = 0;
   let acknowledgedEmails = 0;
+  let overdueAcknowledgements = 0;
   let urgentEmails = 0;
 
   for (const alert of nonSpam) {
@@ -383,10 +582,13 @@ export function computeCompanyDashboardKPIs(
     if (!isRead) unreadEmails += 1;
 
     const hasPending = alert.pendingCount > 0 || (alert.assignedUserIds.length > 0 && alert.acknowledgedCount === 0);
+    const isFullyAcked =
+      alert.assignedUserIds.length > 0 && alert.pendingCount === 0 && alert.acknowledgedCount > 0;
+    const overdue = isAlertOverdue(alert, nowMs, slaHoursOverride);
+
     if (hasPending) pendingAcknowledgements += 1;
-    if (alert.assignedUserIds.length > 0 && alert.pendingCount === 0 && alert.acknowledgedCount > 0) {
-      acknowledgedEmails += 1;
-    }
+    if (isFullyAcked) acknowledgedEmails += 1;
+    if (overdue) overdueAcknowledgements += 1;
 
     const isUrgent = alert.priority === 'CRITICAL' || alert.urgency === 'critical';
     if (isUrgent) urgentEmails += 1;
@@ -394,11 +596,21 @@ export function computeCompanyDashboardKPIs(
     const key = alert.departmentId || 'unassigned';
     const label = alert.departmentName || 'Unassigned';
     if (!deptMap.has(key)) {
-      deptMap.set(key, { departmentId: key, departmentName: label, total: 0, pending: 0, urgent: 0 });
+      deptMap.set(key, {
+        departmentId: key,
+        departmentName: label,
+        total: 0,
+        pending: 0,
+        acknowledged: 0,
+        overdue: 0,
+        urgent: 0,
+      });
     }
     const bucket = deptMap.get(key)!;
     bucket.total += 1;
     if (hasPending) bucket.pending += 1;
+    if (isFullyAcked) bucket.acknowledged += 1;
+    if (overdue) bucket.overdue += 1;
     if (isUrgent) bucket.urgent += 1;
   }
 
@@ -407,6 +619,7 @@ export function computeCompanyDashboardKPIs(
     unreadEmails,
     pendingAcknowledgements,
     acknowledgedEmails,
+    overdueAcknowledgements,
     urgentEmails,
     departmentCounts: Array.from(deptMap.values()).sort((a, b) => b.total - a.total),
   };
@@ -416,7 +629,8 @@ export function filterCompanyAlerts(
   alerts: CompanyMailAlert[],
   filters: CompanyEmailFilterState,
   currentUserId: string,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  slaHoursOverride?: number
 ): CompanyMailAlert[] {
   const q = filters.searchQuery.trim().toLowerCase();
 
@@ -434,6 +648,12 @@ export function filterCompanyAlerts(
       const userAcked = alert.acknowledgedUserIds?.includes(currentUserId);
       const userAssigned = alert.assignedUserIds?.includes(currentUserId);
       if (filters.ackStatus === 'PENDING' && alert.pendingCount === 0) return false;
+      if (
+        filters.ackStatus === 'OVERDUE' &&
+        !isAlertOverdue(alert, nowMs, slaHoursOverride)
+      ) {
+        return false;
+      }
       if (
         filters.ackStatus === 'ACKNOWLEDGED' &&
         !(alert.assignedUserIds.length > 0 && alert.pendingCount === 0 && alert.acknowledgedCount > 0)

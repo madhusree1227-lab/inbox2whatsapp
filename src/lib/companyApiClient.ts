@@ -11,6 +11,8 @@ export interface ClassifiedCompanyMessage extends ParsedGmailMessage {
   deadline: string;
   isSpam: boolean;
   spamScore: number;
+  suggestedDepartmentId?: string;
+  suggestedDepartmentReason?: string;
 }
 
 async function companyApiRequest<T>(
@@ -51,17 +53,24 @@ export async function fetchCompanyGmailBackendStatus(
 export async function connectCompanyGmailBackend(
   firebaseIdToken: string,
   companyId: string,
-  accessToken: string
+  accessToken: string,
+  options?: { refreshToken?: string; expiresInSeconds?: number }
 ): Promise<{
   connected: boolean;
   companyId: string;
   gmailAddress: string;
   historyId: string;
   expiresAt: string;
+  hasRefreshToken?: boolean;
+  persistentVault?: boolean;
 }> {
   return companyApiRequest(`/api/company/${encodeURIComponent(companyId)}/gmail/connect`, firebaseIdToken, {
     method: 'POST',
-    body: { accessToken },
+    body: {
+      accessToken,
+      ...(options?.refreshToken ? { refreshToken: options.refreshToken } : {}),
+      ...(options?.expiresInSeconds ? { expiresInSeconds: options.expiresInSeconds } : {}),
+    },
   });
 }
 
@@ -84,6 +93,7 @@ export async function syncCompanyGmailBackend(
     forceFullSync?: boolean;
     classifyEmails?: boolean;
     spamDetectionEnabled?: boolean;
+    departments?: Array<{ deptId: string; name: string; description?: string }>;
   }
 ): Promise<{
   emailAddress: string;

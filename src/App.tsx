@@ -2438,10 +2438,12 @@ export default function App() {
                   members={companyWorkspace.members}
                   notificationLogs={companyWorkspace.notificationLogs}
                   currentMember={companyWorkspace.currentMember}
+                  ackReports={companyWorkspace.ackReports}
                   initialFilter={mailAlertsFilter}
                   initialSelectedAlertId={selectedMailAlertId}
                   onMarkRead={companyWorkspace.markAlertRead}
                   onAcknowledge={companyWorkspace.acknowledgeAlert}
+                  onRerouteAlert={companyWorkspace.rerouteAlert}
                   onRetryNotifications={companyWorkspace.retryAlertNotifications}
                 />
               </div>

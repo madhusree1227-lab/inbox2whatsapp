@@ -693,6 +693,8 @@ export async function acknowledgeCompanyAlert(
         userName: truncateText(member.displayName || member.email || 'Team Member', 120),
         userEmail: truncateText(member.email || '', 254),
         departmentId: truncateText(String(alertData.departmentId || ''), 128),
+        gmailMessageId: truncateText(String(alertData.gmailMessageId || ''), 128),
+        status: 'acknowledged',
         note: truncateText(note.trim(), 240),
         acknowledgedAt: serverTimestamp(),
       });
@@ -706,6 +708,41 @@ export async function acknowledgeCompanyAlert(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `companies/${safeCo}/alerts/${safeAlert}/acknowledgements/${safeUid}`);
+  }
+}
+
+export async function rerouteCompanyAlert(
+  companyId: string,
+  alertId: string,
+  targetDept: { deptId: string; name: string },
+  assignedUserIds: string[]
+): Promise<void> {
+  const safeCo = sanitizeFirestoreId(companyId);
+  const safeAlert = sanitizeFirestoreId(alertId);
+  const alertRef = doc(db, 'companies', safeCo, 'alerts', safeAlert);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(alertRef);
+      if (!snap.exists()) throw new Error('Company alert not found.');
+      const data = snap.data();
+      const acked = Array.isArray(data.acknowledgedUserIds)
+        ? (data.acknowledgedUserIds as string[])
+        : [];
+      const nextAssigned = Array.from(new Set(assignedUserIds.slice(0, 50).map(sanitizeFirestoreId)));
+      const nextPending = Math.max(0, nextAssigned.filter((id) => !acked.includes(id)).length);
+      tx.update(alertRef, {
+        departmentId: targetDept.deptId ? sanitizeFirestoreId(targetDept.deptId) : '',
+        departmentName: truncateText(targetDept.name || 'Unassigned', 80),
+        matchedRuleId: '',
+        matchedRuleName: 'Manual admin routing',
+        assignedUserIds: nextAssigned,
+        pendingCount: nextPending,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `companies/${safeCo}/alerts/${safeAlert}`);
   }
 }
 
@@ -758,6 +795,11 @@ export async function saveCompanyNotificationLog(
         ...base,
       });
     } else {
+      const existingData = snap.data();
+      // Never downgrade an already delivered 'sent' record to skipped/failed/unconfigured
+      if (existingData.status === 'sent' && log.status !== 'sent') {
+        return;
+      }
       await updateDoc(ref, base);
     }
   } catch (err) {
@@ -1030,6 +1072,8 @@ export function subscribeAlertAcknowledgements(
               userName: String(d.userName || ''),
               userEmail: String(d.userEmail || ''),
               departmentId: String(d.departmentId || ''),
+              gmailMessageId: String(d.gmailMessageId || ''),
+              status: 'acknowledged' as const,
               note: String(d.note || ''),
               acknowledgedAt: tsToIso(d.acknowledgedAt),
             };

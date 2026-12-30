@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Plus, Trash2, GitBranch, Building2, Star, ShieldOff, Save } from 'lucide-react';
+import { Plus, Trash2, GitBranch, Building2, Star, ShieldOff, Save, Pencil, X } from 'lucide-react';
 import type { AlertRulesPreferences } from '../../types/app';
 import type {
   CompanyDepartment,
@@ -58,6 +58,8 @@ export function CompanyRoutingTab({
   const [deptBusy, setDeptBusy] = useState(false);
 
   // Routing rule form
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editingRuleActive, setEditingRuleActive] = useState<boolean>(true);
   const [ruleName, setRuleName] = useState('');
   const [ruleDeptId, setRuleDeptId] = useState(departments[0]?.deptId || '');
   const [ruleOrder, setRuleOrder] = useState('10');
@@ -101,6 +103,29 @@ export function CompanyRoutingTab({
     }
   };
 
+  const resetRuleForm = () => {
+    setEditingRuleId(null);
+    setEditingRuleActive(true);
+    setRuleName('');
+    setRuleOrder('10');
+    setRuleSenders('');
+    setRuleDomains('');
+    setRuleKeywords('');
+    setRulePriorities([]);
+  };
+
+  const startEditRule = (rule: CompanyRoutingRule) => {
+    setEditingRuleId(rule.ruleId);
+    setEditingRuleActive(rule.active);
+    setRuleName(rule.name);
+    setRuleDeptId(rule.departmentId);
+    setRuleOrder(String(rule.priorityOrder));
+    setRuleSenders(rule.matchSenderEmails.join(', '));
+    setRuleDomains(rule.matchDomains.join(', '));
+    setRuleKeywords(rule.matchKeywords.join(', '));
+    setRulePriorities([...rule.matchPriorities]);
+  };
+
   const handleAddRule = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetDeptId = ruleDeptId || departments[0]?.deptId || '';
@@ -108,6 +133,7 @@ export function CompanyRoutingTab({
     setRuleBusy(true);
     try {
       await onSaveRule({
+        ...(editingRuleId ? { ruleId: editingRuleId } : {}),
         name: ruleName.trim(),
         departmentId: targetDeptId,
         priorityOrder: Math.max(1, Math.min(1000, Number(ruleOrder) || 100)),
@@ -115,14 +141,9 @@ export function CompanyRoutingTab({
         matchDomains: splitCsv(ruleDomains),
         matchKeywords: splitCsv(ruleKeywords),
         matchPriorities: rulePriorities,
-        active: true,
+        active: editingRuleId ? editingRuleActive : true,
       });
-      setRuleName('');
-      setRuleOrder('10');
-      setRuleSenders('');
-      setRuleDomains('');
-      setRuleKeywords('');
-      setRulePriorities([]);
+      resetRuleForm();
     } finally {
       setRuleBusy(false);
     }
@@ -327,6 +348,15 @@ export function CompanyRoutingTab({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      onClick={() => startEditRule(rule)}
+                      aria-label={`Edit rule ${rule.name}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#E4E1EE] text-[11px] font-medium text-[#5B21B6] hover:bg-[#F5F3FF] whitespace-nowrap"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      Edit
+                    </button>
+                    <button
+                      type="button"
                       onClick={() =>
                         void onSaveRule({
                           ruleId: rule.ruleId,
@@ -346,7 +376,10 @@ export function CompanyRoutingTab({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void onDeleteRule(rule.ruleId)}
+                      onClick={() => {
+                        if (editingRuleId === rule.ruleId) resetRuleForm();
+                        void onDeleteRule(rule.ruleId);
+                      }}
                       aria-label={`Delete rule ${rule.name}`}
                       className="p-1.5 rounded text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2]"
                     >
@@ -361,7 +394,21 @@ export function CompanyRoutingTab({
 
         {isCompanyAdmin && departments.length > 0 && (
           <form onSubmit={handleAddRule} className="space-y-3 pt-2 border-t border-[#F1F5F9]">
-            <p className="text-xs font-semibold text-[#334155]">Create Routing Rule</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#334155]">
+                {editingRuleId ? 'Edit Routing Rule' : 'Create Routing Rule'}
+              </p>
+              {editingRuleId && (
+                <button
+                  type="button"
+                  onClick={resetRuleForm}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] hover:text-[#0F172A]"
+                >
+                  <X className="w-3 h-3" />
+                  Cancel edit
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
               <input
                 type="text"
@@ -437,8 +484,8 @@ export function CompanyRoutingTab({
                 disabled={ruleBusy}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-semibold hover:bg-[#5B21B6] disabled:opacity-60 whitespace-nowrap"
               >
-                <Plus className="w-3.5 h-3.5" />
-                Save Rule
+                {editingRuleId ? <Save className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                {editingRuleId ? 'Update Rule' : 'Save Rule'}
               </button>
             </div>
           </form>

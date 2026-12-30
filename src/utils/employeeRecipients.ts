@@ -232,11 +232,19 @@ export function computeRecipientDashboardStats(
   let whatsappSent = 0;
   let whatsappFailed = 0;
   let whatsappSkipped = 0;
+  let emailSent = 0;
+  let emailFailed = 0;
+  let emailSkipped = 0;
   for (const log of notificationLogs) {
-    if (log.channel !== 'whatsapp') continue;
-    if (log.status === 'sent') whatsappSent += 1;
-    else if (log.status === 'failed') whatsappFailed += 1;
-    else whatsappSkipped += 1;
+    if (log.channel === 'whatsapp') {
+      if (log.status === 'sent') whatsappSent += 1;
+      else if (log.status === 'failed') whatsappFailed += 1;
+      else whatsappSkipped += 1;
+    } else if (log.channel === 'email') {
+      if (log.status === 'sent') emailSent += 1;
+      else if (log.status === 'failed') emailFailed += 1;
+      else emailSkipped += 1;
+    }
   }
 
   return {
@@ -247,5 +255,8 @@ export function computeRecipientDashboardStats(
     whatsappSent,
     whatsappFailed,
     whatsappSkipped,
+    emailSent,
+    emailFailed,
+    emailSkipped,
   };
 }

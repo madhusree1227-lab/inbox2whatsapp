@@ -3,6 +3,7 @@ import type { User } from 'firebase/auth';
 import type { AlertRulesPreferences, WhatsAppLiveState } from '../types/app';
 import type {
   BackendCompanyGmailStatus,
+  CompanyAcknowledgementReports,
   CompanyDashboardKPIs,
   CompanyDeliveryStatus,
   CompanyDepartment,
@@ -37,6 +38,7 @@ import {
   loadPendingInvitationsForEmail,
   loadUserCompanyMemberships,
   markCompanyAlertRead,
+  rerouteCompanyAlert,
   revokeCompanyInvitation,
   saveCompanyMailAlertIfNew,
   saveCompanyNotificationLog,
@@ -57,6 +59,7 @@ import {
   updateOwnCompanyMemberPreferences,
 } from '../lib/companyStore';
 import {
+  computeAcknowledgementReports,
   computeCompanyDashboardKPIs,
   routeCompanyEmail,
   selectDepartmentRecipients,
@@ -92,6 +95,7 @@ export interface CompanyWorkspaceController {
   notificationLogs: CompanyNotificationLog[];
   pendingInvites: CompanyInvitation[];
   kpis: CompanyDashboardKPIs;
+  ackReports: CompanyAcknowledgementReports;
   recipientStats: EmployeeRecipientDashboardStats;
   myPendingAckCount: number;
   gmailBackendStatus: BackendCompanyGmailStatus | null;
@@ -108,6 +112,7 @@ export interface CompanyWorkspaceController {
   syncSharedGmail: (forceFullSync?: boolean) => Promise<void>;
   markAlertRead: (alert: CompanyMailAlert) => Promise<void>;
   acknowledgeAlert: (alert: CompanyMailAlert, note: string) => Promise<void>;
+  rerouteAlert: (alert: CompanyMailAlert, targetDeptId: string) => Promise<void>;
   retryAlertNotifications: (alert: CompanyMailAlert) => Promise<void>;
   createDepartment: (input: { name: string; description: string; isDefault: boolean }) => Promise<void>;
   updateDepartment: (
@@ -141,8 +146,14 @@ const EMPTY_KPIS: CompanyDashboardKPIs = {
   unreadEmails: 0,
   pendingAcknowledgements: 0,
   acknowledgedEmails: 0,
+  overdueAcknowledgements: 0,
   urgentEmails: 0,
   departmentCounts: [],
+};
+
+const EMPTY_ACK_REPORTS: CompanyAcknowledgementReports = {
+  byDepartment: [],
+  byEmployee: [],
 };
 
 export function useCompanyWorkspace({
@@ -286,6 +297,14 @@ export function useCompanyWorkspace({
     [activeCompanyId, alerts, departments, uid]
   );
 
+  const ackReports = useMemo(
+    () =>
+      activeCompanyId
+        ? computeAcknowledgementReports(alerts, departments, members, whatsappRecipients)
+        : EMPTY_ACK_REPORTS,
+    [activeCompanyId, alerts, departments, members, whatsappRecipients]
+  );
+
   const recipientStats = useMemo(
     () => computeRecipientDashboardStats(whatsappRecipients, departments, notificationLogs, members.length),
     [departments, members.length, notificationLogs, whatsappRecipients]
@@ -350,139 +369,171 @@ export function useCompanyWorkspace({
       let emailStatus: CompanyDeliveryStatus = 'skipped';
 
       const waTargets = selectRoutedWhatsAppTargets(alert, whatsappRecipients, members);
-      if (targetCompany.whatsappNotificationsEnabled && waTargets.length > 0) {
-        if (!canUseWhatsApp) {
-          waStatus = 'failed';
-        } else {
-          let sentCount = 0;
-          let failCount = 0;
-          for (const target of waTargets) {
-            const alreadySent =
-              !forceRetry &&
-              notificationLogs.some(
-                (l) =>
-                  l.alertId === alert.alertId &&
-                  l.userId === target.recipientKey &&
-                  l.channel === 'whatsapp' &&
-                  l.status === 'sent'
-              );
-            if (alreadySent) {
-              sentCount += 1;
-              continue;
-            }
-            const text = [
-              `[${targetCompany.name} · ${alert.departmentName}] ${alert.priority}`,
-              `From: ${alert.sender || alert.senderEmail}`,
-              `Subject: ${alert.subject || '(No subject)'}`,
-              alert.aiSummary || alert.bodyPreview || '',
-              'Please open Inbox2WhatsApp Mail Alerts to explicitly acknowledge.',
-            ]
-              .filter(Boolean)
-              .join('\n');
-
-            try {
-              const res = await sendWhatsAppMessageApi(idToken, {
-                recipientPhone: target.whatsappPhone,
-                message: text,
-              });
-              const status: CompanyDeliveryStatus = res.confirmed ? 'sent' : 'failed';
-              if (res.confirmed) sentCount += 1;
-              else failCount += 1;
-              await saveCompanyNotificationLog(targetCompany.companyId, {
-                alertId: alert.alertId,
-                gmailMessageId: alert.gmailMessageId,
-                userId: target.recipientKey,
-                userName: target.displayName,
-                channel: 'whatsapp',
-                recipient: target.whatsappPhone,
-                status,
-                attempts: forceRetry ? 2 : 1,
-                errorDetails: res.error || '',
-                sentAt: res.confirmed ? res.sentAt || new Date().toISOString() : '',
-              });
-            } catch (err) {
-              failCount += 1;
-              await saveCompanyNotificationLog(targetCompany.companyId, {
-                alertId: alert.alertId,
-                gmailMessageId: alert.gmailMessageId,
-                userId: target.recipientKey,
-                userName: target.displayName,
-                channel: 'whatsapp',
-                recipient: target.whatsappPhone,
-                status: 'failed',
-                attempts: forceRetry ? 2 : 1,
-                errorDetails: err instanceof Error ? err.message : 'WhatsApp delivery error',
-                sentAt: '',
-              });
-            }
-          }
-          waStatus = sentCount > 0 ? 'sent' : failCount > 0 ? 'failed' : 'skipped';
+      if (!targetCompany.whatsappNotificationsEnabled || waTargets.length === 0) {
+        waStatus = 'skipped';
+        if (!forceRetry && isCompanyAdmin && uid && !alert.isSpam && alert.priority !== 'SPAM') {
+          await saveCompanyNotificationLog(targetCompany.companyId, {
+            alertId: alert.alertId,
+            gmailMessageId: alert.gmailMessageId,
+            userId: uid,
+            userName: 'WhatsApp Channel',
+            channel: 'whatsapp',
+            recipient: '',
+            status: 'skipped',
+            attempts: 0,
+            errorDetails: !targetCompany.whatsappNotificationsEnabled
+              ? 'WhatsApp channel disabled by admin.'
+              : 'No active WhatsApp recipients in department.',
+            sentAt: '',
+          }).catch(() => {});
         }
+      } else if (!canUseWhatsApp) {
+        waStatus = 'failed';
+      } else {
+        let sentCount = 0;
+        let failCount = 0;
+        for (const target of waTargets) {
+          const alreadySent =
+            !forceRetry &&
+            notificationLogs.some(
+              (l) =>
+                l.alertId === alert.alertId &&
+                l.userId === target.recipientKey &&
+                l.channel === 'whatsapp' &&
+                l.status === 'sent'
+            );
+          if (alreadySent) {
+            sentCount += 1;
+            continue;
+          }
+          const text = [
+            `[${targetCompany.name} · ${alert.departmentName}] ${alert.priority}`,
+            `From: ${alert.sender || alert.senderEmail}`,
+            `Subject: ${alert.subject || '(No subject)'}`,
+            alert.aiSummary || alert.bodyPreview || '',
+            'Please open Inbox2WhatsApp Mail Alerts to explicitly acknowledge.',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+          try {
+            const res = await sendWhatsAppMessageApi(idToken, {
+              recipientPhone: target.whatsappPhone,
+              message: text,
+            });
+            const status: CompanyDeliveryStatus = res.confirmed ? 'sent' : 'failed';
+            if (res.confirmed) sentCount += 1;
+            else failCount += 1;
+            await saveCompanyNotificationLog(targetCompany.companyId, {
+              alertId: alert.alertId,
+              gmailMessageId: alert.gmailMessageId,
+              userId: target.recipientKey,
+              userName: target.displayName,
+              channel: 'whatsapp',
+              recipient: target.whatsappPhone,
+              status,
+              attempts: forceRetry ? 2 : 1,
+              errorDetails: res.error || '',
+              sentAt: res.confirmed ? res.sentAt || new Date().toISOString() : '',
+            });
+          } catch (err) {
+            failCount += 1;
+            await saveCompanyNotificationLog(targetCompany.companyId, {
+              alertId: alert.alertId,
+              gmailMessageId: alert.gmailMessageId,
+              userId: target.recipientKey,
+              userName: target.displayName,
+              channel: 'whatsapp',
+              recipient: target.whatsappPhone,
+              status: 'failed',
+              attempts: forceRetry ? 2 : 1,
+              errorDetails: err instanceof Error ? err.message : 'WhatsApp delivery error',
+              sentAt: '',
+            });
+          }
+        }
+        waStatus = sentCount > 0 ? 'sent' : failCount > 0 ? 'failed' : 'skipped';
       }
 
       const emailRecipients = selectDepartmentRecipients(alert, members, 'email');
-      if (targetCompany.emailNotificationsEnabled && emailRecipients.length > 0) {
-        if (!gmailBackendStatus?.emailNotificationsConfigured) {
-          emailStatus = 'unconfigured';
-        } else {
-          let sentCount = 0;
-          let failCount = 0;
-          for (const member of emailRecipients) {
-            const alreadySent =
-              !forceRetry &&
-              notificationLogs.some(
-                (l) =>
-                  l.alertId === alert.alertId &&
-                  l.userId === member.userId &&
-                  l.channel === 'email' &&
-                  l.status === 'sent'
-              );
-            if (alreadySent) {
-              sentCount += 1;
-              continue;
-            }
-            try {
-              const res = await sendCompanyEmailNotificationApi(idToken, targetCompany.companyId, {
-                toEmail: member.email,
-                companyName: targetCompany.name,
-                departmentName: alert.departmentName,
-                priority: alert.priority,
-                sender: alert.sender || alert.senderEmail,
-                subject: alert.subject,
-                preview: alert.aiSummary || alert.bodyPreview,
-              });
-              if (res.status === 'sent') sentCount += 1;
-              else if (res.status === 'failed') failCount += 1;
-              await saveCompanyNotificationLog(targetCompany.companyId, {
-                alertId: alert.alertId,
-                gmailMessageId: alert.gmailMessageId,
-                userId: member.userId,
-                userName: member.displayName,
-                channel: 'email',
-                recipient: member.email,
-                status: res.status,
-                attempts: forceRetry ? 2 : 1,
-                errorDetails: res.error || '',
-                sentAt: res.status === 'sent' ? new Date().toISOString() : '',
-              });
-            } catch (err) {
-              failCount += 1;
-              await saveCompanyNotificationLog(targetCompany.companyId, {
-                alertId: alert.alertId,
-                gmailMessageId: alert.gmailMessageId,
-                userId: member.userId,
-                userName: member.displayName,
-                channel: 'email',
-                recipient: member.email,
-                status: 'failed',
-                attempts: forceRetry ? 2 : 1,
-                errorDetails: err instanceof Error ? err.message : 'Email notification failed',
-                sentAt: '',
-              });
-            }
-          }
-          emailStatus = sentCount > 0 ? 'sent' : failCount > 0 ? 'failed' : 'unconfigured';
+      if (!targetCompany.emailNotificationsEnabled || emailRecipients.length === 0) {
+        emailStatus = 'skipped';
+        if (!forceRetry && isCompanyAdmin && uid && !alert.isSpam && alert.priority !== 'SPAM') {
+          await saveCompanyNotificationLog(targetCompany.companyId, {
+            alertId: alert.alertId,
+            gmailMessageId: alert.gmailMessageId,
+            userId: uid,
+            userName: 'Email Channel',
+            channel: 'email',
+            recipient: '',
+            status: 'skipped',
+            attempts: 0,
+            errorDetails: !targetCompany.emailNotificationsEnabled
+              ? 'Email channel disabled by admin.'
+              : 'No department members opted in to email alerts.',
+            sentAt: '',
+          }).catch(() => {});
         }
+      } else if (!gmailBackendStatus?.emailNotificationsConfigured) {
+        emailStatus = 'unconfigured';
+      } else {
+        let sentCount = 0;
+        let failCount = 0;
+        for (const member of emailRecipients) {
+          const alreadySent =
+            !forceRetry &&
+            notificationLogs.some(
+              (l) =>
+                l.alertId === alert.alertId &&
+                l.userId === member.userId &&
+                l.channel === 'email' &&
+                l.status === 'sent'
+            );
+          if (alreadySent) {
+            sentCount += 1;
+            continue;
+          }
+          try {
+            const res = await sendCompanyEmailNotificationApi(idToken, targetCompany.companyId, {
+              toEmail: member.email,
+              companyName: targetCompany.name,
+              departmentName: alert.departmentName,
+              priority: alert.priority,
+              sender: alert.sender || alert.senderEmail,
+              subject: alert.subject,
+              preview: alert.aiSummary || alert.bodyPreview,
+            });
+            if (res.status === 'sent') sentCount += 1;
+            else if (res.status === 'failed') failCount += 1;
+            await saveCompanyNotificationLog(targetCompany.companyId, {
+              alertId: alert.alertId,
+              gmailMessageId: alert.gmailMessageId,
+              userId: member.userId,
+              userName: member.displayName,
+              channel: 'email',
+              recipient: member.email,
+              status: res.status,
+              attempts: forceRetry ? 2 : 1,
+              errorDetails: res.error || '',
+              sentAt: res.status === 'sent' ? new Date().toISOString() : '',
+            });
+          } catch (err) {
+            failCount += 1;
+            await saveCompanyNotificationLog(targetCompany.companyId, {
+              alertId: alert.alertId,
+              gmailMessageId: alert.gmailMessageId,
+              userId: member.userId,
+              userName: member.displayName,
+              channel: 'email',
+              recipient: member.email,
+              status: 'failed',
+              attempts: forceRetry ? 2 : 1,
+              errorDetails: err instanceof Error ? err.message : 'Email notification failed',
+              sentAt: '',
+            });
+          }
+        }
+        emailStatus = sentCount > 0 ? 'sent' : failCount > 0 ? 'failed' : 'unconfigured';
       }
 
       await updateCompanyAlertDispatchStatus(targetCompany.companyId, alert.alertId, {
@@ -492,9 +543,11 @@ export function useCompanyWorkspace({
     },
     [
       gmailBackendStatus?.emailNotificationsConfigured,
+      isCompanyAdmin,
       members,
       notificationLogs,
       requireIdToken,
+      uid,
       whatsappRecipients,
       whatsappState?.hasPersistedSession,
       whatsappState?.status,
@@ -554,6 +607,9 @@ export function useCompanyWorkspace({
       try {
         const idToken = await requireIdToken();
         const knownIds = alerts.map((a) => a.gmailMessageId);
+        const activeDepartments = departments
+          .filter((d) => d.active)
+          .map((d) => ({ deptId: d.deptId, name: d.name, description: d.description || '' }));
         const syncResp = await syncCompanyGmailBackend(idToken, company.companyId, {
           historyId: forceFullSync ? undefined : company.gmailMeta.historyId || undefined,
           knownMessageIds: knownIds,
@@ -561,6 +617,7 @@ export function useCompanyWorkspace({
           maxResults: 20,
           classifyEmails: true,
           spamDetectionEnabled: true,
+          departments: activeDepartments,
         });
 
         let createdCount = 0;
@@ -577,6 +634,8 @@ export function useCompanyWorkspace({
               aiSummary: msg.aiSummary,
               classification: msg.classification,
               isSpam: msg.isSpam,
+              suggestedDepartmentId: msg.suggestedDepartmentId,
+              suggestedDepartmentReason: msg.suggestedDepartmentReason,
             },
             departments,
             rules,
@@ -680,6 +739,7 @@ export function useCompanyWorkspace({
         await updateCompanySettings(company.companyId, {
           gmailMeta: {
             ...company.gmailMeta,
+            connectionStatus: 'error',
             lastError: msg,
           },
         }).catch(() => {});
@@ -718,6 +778,25 @@ export function useCompanyWorkspace({
       showToast('success', 'Alert explicitly acknowledged.');
     },
     [company, currentMember, showToast]
+  );
+
+  const rerouteAlert = useCallback(
+    async (alert: CompanyMailAlert, targetDeptId: string) => {
+      if (!company || !isCompanyAdmin) return;
+      const targetDept =
+        targetDeptId === 'unassigned'
+          ? { deptId: '', name: 'Unassigned' }
+          : departments.find((d) => d.deptId === targetDeptId);
+      if (!targetDept) return;
+      const assignedIds = targetDept.deptId
+        ? members
+            .filter((m) => m.status === 'active' && m.departmentIds.includes(targetDept.deptId))
+            .map((m) => m.userId)
+        : members.filter((m) => m.status === 'active' && m.role === 'company_admin').map((m) => m.userId);
+      await rerouteCompanyAlert(company.companyId, alert.alertId, targetDept, assignedIds);
+      showToast('success', `Alert routed to ${targetDept.name}.`);
+    },
+    [company, departments, isCompanyAdmin, members, showToast]
   );
 
   const retryAlertNotifications = useCallback(
@@ -946,6 +1025,7 @@ export function useCompanyWorkspace({
     notificationLogs,
     pendingInvites,
     kpis,
+    ackReports,
     recipientStats,
     myPendingAckCount,
     gmailBackendStatus,
@@ -962,6 +1042,7 @@ export function useCompanyWorkspace({
     syncSharedGmail,
     markAlertRead,
     acknowledgeAlert,
+    rerouteAlert,
     retryAlertNotifications,
     createDepartment,
     updateDepartment,

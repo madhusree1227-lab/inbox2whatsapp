@@ -21,6 +21,8 @@ export type CompanyNotificationChannel = 'in_app' | 'whatsapp' | 'email';
 
 export type CompanyDeliveryStatus = 'queued' | 'sent' | 'failed' | 'skipped' | 'unconfigured';
 
+export type AcknowledgementStatus = 'pending' | 'acknowledged' | 'overdue';
+
 export interface CompanyGmailMeta {
   gmailAddress: string;
   connectionStatus: CompanyGmailConnectionStatus;
@@ -155,6 +157,8 @@ export interface CompanyAlertAcknowledgement {
   userName: string;
   userEmail: string;
   departmentId: string;
+  gmailMessageId?: string;
+  status?: 'acknowledged';
   note: string;
   acknowledgedAt: string;
 }
@@ -180,20 +184,50 @@ export interface CompanyDashboardKPIs {
   unreadEmails: number;
   pendingAcknowledgements: number;
   acknowledgedEmails: number;
+  overdueAcknowledgements: number;
   urgentEmails: number;
   departmentCounts: Array<{
     departmentId: string;
     departmentName: string;
     total: number;
     pending: number;
+    acknowledged: number;
+    overdue: number;
     urgent: number;
   }>;
+}
+
+export interface DepartmentAckReportRow {
+  departmentId: string;
+  departmentName: string;
+  totalAlerts: number;
+  totalAssignments: number;
+  acknowledged: number;
+  pending: number;
+  overdue: number;
+}
+
+export interface EmployeeAckReportRow {
+  userId: string;
+  employeeId: string;
+  name: string;
+  departmentIds: string[];
+  departmentNames: string[];
+  assigned: number;
+  acknowledged: number;
+  pending: number;
+  overdue: number;
+}
+
+export interface CompanyAcknowledgementReports {
+  byDepartment: DepartmentAckReportRow[];
+  byEmployee: EmployeeAckReportRow[];
 }
 
 export interface CompanyEmailFilterState {
   departmentId: string;
   priority: 'ALL' | EmailClassification;
-  ackStatus: 'ALL' | 'PENDING' | 'ACKNOWLEDGED' | 'PARTIAL' | 'MY_PENDING';
+  ackStatus: 'ALL' | 'PENDING' | 'OVERDUE' | 'ACKNOWLEDGED' | 'PARTIAL' | 'MY_PENDING';
   dateRange: 'ALL' | 'TODAY' | '7D' | '30D';
   searchQuery: string;
 }
@@ -201,9 +235,14 @@ export interface CompanyEmailFilterState {
 export interface BackendCompanyGmailStatus {
   companyId: string;
   tokenActive: boolean;
+  hasRefreshToken?: boolean;
+  persistentVault?: boolean;
+  oauthRefreshConfigured?: boolean;
+  syncState?: 'connected' | 'syncing' | 'failed' | 'disconnected';
   gmailAddress: string;
   expiresAt: string | null;
   connectedByEmail: string;
+  lastError?: string;
   emailNotificationsConfigured: boolean;
 }
 
@@ -241,5 +280,8 @@ export interface EmployeeRecipientDashboardStats {
   whatsappSent: number;
   whatsappFailed: number;
   whatsappSkipped: number;
+  emailSent: number;
+  emailFailed: number;
+  emailSkipped: number;
 }
 

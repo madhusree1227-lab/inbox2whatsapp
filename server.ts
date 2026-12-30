@@ -39,8 +39,11 @@ import { validatePairingPhone, validateRecipientPhone } from './src/utils/phone'
 import { isValidPushEndpointUrl } from './src/utils/pushNotifications';
 import {
   deleteCompanyGmailToken,
+  exchangeGoogleOAuthCode,
   getCompanyGmailTokenStatus,
+  refreshCompanyGmailAccessToken,
   retrieveCompanyGmailToken,
+  setCompanyGmailLastError,
   storeCompanyGmailToken,
 } from './server/companyTokenVault';
 import {
@@ -784,8 +787,23 @@ const companyUserLimiter = rateLimit({
   message: { error: 'Too many organization alert requests. Please wait a moment and try again.' },
 });
 
+const syncingCompanyIds = new Set<string>();
+
 const companyGmailConnectSchema = z.object({
   accessToken: z.string().min(20).max(4096),
+  refreshToken: z.string().min(16).max(4096).optional(),
+  expiresInSeconds: z.number().int().min(60).max(7200).optional(),
+});
+
+const companyGmailExchangeCodeSchema = z.object({
+  authCode: z.string().min(8).max(2048),
+  redirectUri: z.string().url().max(512),
+});
+
+const companyDepartmentCandidateSchema = z.object({
+  deptId: z.string().min(1).max(128),
+  name: z.string().min(1).max(80),
+  description: z.string().max(240).optional(),
 });
 
 const companyGmailSyncSchema = z.object({
@@ -795,6 +813,7 @@ const companyGmailSyncSchema = z.object({
   forceFullSync: z.boolean().optional(),
   classifyEmails: z.boolean().default(true),
   spamDetectionEnabled: z.boolean().default(true),
+  departments: z.array(companyDepartmentCandidateSchema).max(25).optional(),
 });
 
 const companyEmailNotifySchema = z.object({
@@ -817,7 +836,10 @@ app.get(
       res.status(400).json({ error: 'Invalid company identifier.' });
       return;
     }
-    const status = getCompanyGmailTokenStatus(companyId);
+    res.setHeader('Cache-Control', 'no-store');
+    const status = getCompanyGmailTokenStatus(companyId, Date.now(), {
+      isSyncing: syncingCompanyIds.has(companyId),
+    });
     res.json({
       ...status,
       emailNotificationsConfigured: isCompanyEmailNotifierConfigured(),
@@ -858,9 +880,11 @@ app.post(
       const profile = await fetchGmailProfile(parsed.data.accessToken);
       const saved = storeCompanyGmailToken(companyId, {
         accessToken: parsed.data.accessToken,
+        refreshToken: parsed.data.refreshToken,
         gmailAddress: profile.emailAddress,
         connectedByUid: req.authUser!.uid,
         connectedByEmail: req.authUser!.email,
+        ttlMs: parsed.data.expiresInSeconds ? parsed.data.expiresInSeconds * 1000 : undefined,
       });
       res.json({
         connected: true,
@@ -868,6 +892,8 @@ app.post(
         gmailAddress: saved.gmailAddress,
         historyId: profile.historyId || '',
         expiresAt: saved.expiresAt,
+        hasRefreshToken: saved.hasRefreshToken,
+        persistentVault: saved.persistentVault,
       });
     } catch (err) {
       if (err instanceof GmailAuthError) {
@@ -876,6 +902,63 @@ app.post(
       }
       res.status(502).json({
         error: err instanceof Error ? err.message.slice(0, 220) : 'Failed to verify company Gmail account.',
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/company/:companyId/gmail/exchange-code',
+  verifyFirebaseAuth,
+  companyUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const companyId = String(req.params.companyId || '').trim();
+    if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {
+      res.status(400).json({ error: 'Invalid company identifier.' });
+      return;
+    }
+    const parsed = companyGmailExchangeCodeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A valid OAuth authorization code and redirect URI are required.' });
+      return;
+    }
+
+    const existing = retrieveCompanyGmailToken(companyId);
+    if (
+      existing &&
+      existing.connectedByUid &&
+      existing.connectedByUid !== req.authUser!.uid &&
+      !isAdminUser(req.authUser)
+    ) {
+      res.status(403).json({
+        error: 'Only the connecting Company Admin can replace the active shared Gmail session.',
+      });
+      return;
+    }
+
+    try {
+      const exchanged = await exchangeGoogleOAuthCode(parsed.data.authCode, parsed.data.redirectUri);
+      const profile = await fetchGmailProfile(exchanged.accessToken);
+      const saved = storeCompanyGmailToken(companyId, {
+        accessToken: exchanged.accessToken,
+        refreshToken: exchanged.refreshToken,
+        gmailAddress: profile.emailAddress,
+        connectedByUid: req.authUser!.uid,
+        connectedByEmail: req.authUser!.email,
+        ttlMs: exchanged.ttlMs,
+      });
+      res.json({
+        connected: true,
+        companyId: saved.companyId,
+        gmailAddress: saved.gmailAddress,
+        historyId: profile.historyId || '',
+        expiresAt: saved.expiresAt,
+        hasRefreshToken: saved.hasRefreshToken,
+        persistentVault: saved.persistentVault,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message.slice(0, 220) : 'Failed to exchange Google OAuth code.',
       });
     }
   }
@@ -903,6 +986,7 @@ app.delete(
       });
       return;
     }
+    syncingCompanyIds.delete(companyId);
     const removed = deleteCompanyGmailToken(companyId);
     res.json({ ok: true, disconnected: removed });
   }
@@ -925,8 +1009,8 @@ app.post(
       return;
     }
 
-    const tokenEntry = retrieveCompanyGmailToken(companyId);
-    if (!tokenEntry) {
+    const storedToken = retrieveCompanyGmailToken(companyId);
+    if (!storedToken) {
       res.status(401).json({
         error: 'Shared company Gmail session is not connected or has expired. Please reconnect in Settings.',
         code: 'GMAIL_TOKEN_MISSING',
@@ -934,8 +1018,8 @@ app.post(
       return;
     }
     if (
-      tokenEntry.connectedByUid &&
-      tokenEntry.connectedByUid !== req.authUser!.uid &&
+      storedToken.connectedByUid &&
+      storedToken.connectedByUid !== req.authUser!.uid &&
       !isAdminUser(req.authUser)
     ) {
       res.status(403).json({
@@ -944,13 +1028,32 @@ app.post(
       return;
     }
 
+    syncingCompanyIds.add(companyId);
     try {
-      const batch = await fetchGmailMessagesBatch(tokenEntry.accessToken, {
-        historyId: parsed.data.historyId,
-        maxResults: parsed.data.maxResults,
-        knownMessageIds: parsed.data.knownMessageIds,
-        forceFullSync: parsed.data.forceFullSync,
-      });
+      const freshToken = (await refreshCompanyGmailAccessToken(companyId)) || storedToken;
+
+      let batch: Awaited<ReturnType<typeof fetchGmailMessagesBatch>>;
+      try {
+        batch = await fetchGmailMessagesBatch(freshToken.accessToken, {
+          historyId: parsed.data.historyId,
+          maxResults: parsed.data.maxResults,
+          knownMessageIds: parsed.data.knownMessageIds,
+          forceFullSync: parsed.data.forceFullSync,
+        });
+      } catch (firstErr) {
+        if (firstErr instanceof GmailAuthError && storedToken.refreshToken) {
+          const rotated = await refreshCompanyGmailAccessToken(companyId, { forceRefresh: true });
+          if (!rotated) throw firstErr;
+          batch = await fetchGmailMessagesBatch(rotated.accessToken, {
+            historyId: parsed.data.historyId,
+            maxResults: parsed.data.maxResults,
+            knownMessageIds: parsed.data.knownMessageIds,
+            forceFullSync: parsed.data.forceFullSync,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
 
       const classifiedMessages = [];
       for (const msg of batch.messages) {
@@ -965,6 +1068,8 @@ app.post(
           is_spam: boolean;
           spam_score: number;
           spam_indicators: string[];
+          suggestedDepartmentId?: string;
+          suggestedDepartmentReason?: string;
         } | null = null;
 
         const heuristicSpamScore = msg.spamHeuristicScore ?? 0;
@@ -983,6 +1088,7 @@ app.post(
               metadataSpamScore: heuristicSpamScore,
               summaryLength: 'short',
               spamDetectionEnabled: parsed.data.spamDetectionEnabled,
+              departments: parsed.data.departments,
             });
           } catch {
             classification = null;
@@ -999,9 +1105,16 @@ app.post(
           deadline: classification?.deadline || '',
           isSpam: Boolean(classification?.is_spam ?? heuristicIsSpam),
           spamScore: classification?.spam_score ?? heuristicSpamScore,
+          ...(classification?.suggestedDepartmentId
+            ? {
+                suggestedDepartmentId: classification.suggestedDepartmentId,
+                suggestedDepartmentReason: classification.suggestedDepartmentReason || '',
+              }
+            : {}),
         });
       }
 
+      setCompanyGmailLastError(companyId, '');
       res.json({
         emailAddress: batch.profile.emailAddress,
         historyId: batch.historyId,
@@ -1015,14 +1128,20 @@ app.post(
         messages: classifiedMessages,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message.slice(0, 220) : 'Company Gmail sync failed.';
       if (err instanceof GmailAuthError) {
-        deleteCompanyGmailToken(companyId);
-        res.status(401).json({ error: err.message, code: 'GMAIL_TOKEN_EXPIRED' });
+        if (!storedToken.refreshToken) {
+          deleteCompanyGmailToken(companyId);
+        } else {
+          setCompanyGmailLastError(companyId, msg);
+        }
+        res.status(401).json({ error: msg, code: 'GMAIL_TOKEN_EXPIRED' });
         return;
       }
-      res.status(502).json({
-        error: err instanceof Error ? err.message.slice(0, 220) : 'Company Gmail sync failed.',
-      });
+      setCompanyGmailLastError(companyId, msg);
+      res.status(502).json({ error: msg });
+    } finally {
+      syncingCompanyIds.delete(companyId);
     }
   }
 );

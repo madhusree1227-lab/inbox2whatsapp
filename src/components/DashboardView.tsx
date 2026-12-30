@@ -134,6 +134,16 @@ export function DashboardView({
     companyContext?.company.gmailMeta.gmailAddress ||
     companyContext?.gmailBackendStatus?.gmailAddress ||
     '';
+  const sharedGmailState: 'Connected' | 'Syncing' | 'Failed' | 'Disconnected' = companyContext
+    ? companyContext.syncingGmail || companyContext.gmailBackendStatus?.syncState === 'syncing'
+      ? 'Syncing'
+      : companyContext.gmailBackendStatus?.syncState === 'failed' ||
+        companyContext.company.gmailMeta.connectionStatus === 'error'
+      ? 'Failed'
+      : sharedTokenActive
+      ? 'Connected'
+      : 'Disconnected'
+    : 'Disconnected';
   const companyRecentAlerts = companyContext
     ? companyContext.alerts.filter((a) => !a.isSpam && a.priority !== 'SPAM').slice(0, 6)
     : [];
@@ -143,6 +153,7 @@ export function DashboardView({
         departmentId: d.departmentId,
         total: d.total,
         pending: d.pending,
+        overdue: d.overdue,
         urgent: d.urgent,
       }))
     : [];
@@ -282,13 +293,21 @@ export function DashboardView({
           <p className="text-xs text-[#64748B] mb-1">
             {companyActive ? 'Shared Company Gmail' : 'Gmail Connection'}
           </p>
-          <p className="text-sm font-semibold text-[#0F172A] truncate">
+          <p
+            className={`text-sm font-semibold truncate ${
+              companyActive
+                ? sharedGmailState === 'Connected'
+                  ? 'text-[#15803D]'
+                  : sharedGmailState === 'Syncing'
+                  ? 'text-[#6D28D9]'
+                  : sharedGmailState === 'Failed'
+                  ? 'text-[#DC2626]'
+                  : 'text-[#64748B]'
+                : 'text-[#0F172A]'
+            }`}
+          >
             {companyActive
-              ? sharedTokenActive
-                ? 'Connected'
-                : sharedGmailAddress
-                ? 'Reconnect Required'
-                : 'Not Connected'
+              ? sharedGmailState
               : gmailTokenActive
               ? 'Connected'
               : gmailMeta?.gmailAddress
@@ -452,7 +471,7 @@ export function DashboardView({
 
       {/* KPI Stat Cards */}
       {companyActive && companyContext ? (
-        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
           {[
             { label: 'Total Emails', value: companyContext.kpis.totalEmails, tone: 'text-[#0F172A]', icon: Inbox },
             { label: 'Unread Emails', value: companyContext.kpis.unreadEmails, tone: 'text-[#6D28D9]', icon: Mail },
@@ -463,10 +482,16 @@ export function DashboardView({
               icon: Clock,
             },
             {
-              label: 'Acknowledged Emails',
+              label: 'Completed Acknowledgements',
               value: companyContext.kpis.acknowledgedEmails,
               tone: 'text-[#15803D]',
               icon: CheckCircle2,
+            },
+            {
+              label: 'Overdue Acknowledgements',
+              value: companyContext.kpis.overdueAcknowledgements,
+              tone: 'text-[#DC2626]',
+              icon: ShieldAlert,
             },
             { label: 'Urgent Emails', value: companyContext.kpis.urgentEmails, tone: 'text-[#DC2626]', icon: AlertTriangle },
           ].map((item) => {
@@ -498,11 +523,11 @@ export function DashboardView({
         <section className="bg-white border border-[#E4E1EE] rounded-xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-[#0F172A]">Employees &amp; WhatsApp Delivery</h2>
+              <h2 className="text-base font-semibold text-[#0F172A]">Employees &amp; Notification Delivery</h2>
               <p className="text-xs text-[#64748B]">
                 {companyContext.isCompanyAdmin
-                  ? 'Registered employee recipients routed through the linked WhatsApp account.'
-                  : 'Organization department count and your WhatsApp alert delivery status.'}
+                  ? 'Registered employees and live WhatsApp and email alert delivery statistics.'
+                  : 'Organization department count and your alert delivery status.'}
               </p>
             </div>
             <button
@@ -514,7 +539,7 @@ export function DashboardView({
             </button>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
             <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
               <p className="text-xs text-[#64748B]">Total Employees</p>
               <p className="text-xl font-bold text-[#0F172A] tabular-nums mt-1">
@@ -539,9 +564,9 @@ export function DashboardView({
                 {companyContext.recipientStats.totalDepartments}
               </p>
             </div>
-            <div className="col-span-2 md:col-span-2 xl:col-span-1 border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+            <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
               <p className="text-xs text-[#64748B]">WhatsApp Delivery</p>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-xs tabular-nums">
                 <span className="font-semibold text-[#15803D]">
                   {companyContext.recipientStats.whatsappSent} Sent
                 </span>
@@ -550,6 +575,20 @@ export function DashboardView({
                 </span>
                 <span className="font-medium text-[#64748B]">
                   {companyContext.recipientStats.whatsappSkipped} Skipped
+                </span>
+              </div>
+            </div>
+            <div className="border border-[#E4E1EE] rounded-lg p-3.5 bg-[#F8F7FC]/50">
+              <p className="text-xs text-[#64748B]">Email Delivery</p>
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-xs tabular-nums">
+                <span className="font-semibold text-[#15803D]">
+                  {companyContext.recipientStats.emailSent} Sent
+                </span>
+                <span className="font-semibold text-[#DC2626]">
+                  {companyContext.recipientStats.emailFailed} Failed
+                </span>
+                <span className="font-medium text-[#64748B]">
+                  {companyContext.recipientStats.emailSkipped} Skipped
                 </span>
               </div>
             </div>
@@ -627,13 +666,14 @@ export function DashboardView({
                     <th className="py-2 font-medium">Department</th>
                     <th className="py-2 font-medium text-right">Total</th>
                     <th className="py-2 font-medium text-right">Pending</th>
-                    <th className="py-2 font-medium text-right">Urgent</th>
+                    <th className="py-2 font-medium text-right">Ack</th>
+                    <th className="py-2 font-medium text-right">Overdue</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F1F5F9]">
                   {companyContext.kpis.departmentCounts.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-[#64748B]">
+                      <td colSpan={5} className="py-6 text-center text-[#64748B]">
                         No departments configured yet.
                       </td>
                     </tr>
@@ -644,12 +684,13 @@ export function DashboardView({
                         className="hover:bg-[#F8F7FC] cursor-pointer transition-colors"
                         onClick={() => companyContext.onOpenMailAlerts({ departmentId: dept.departmentId })}
                       >
-                        <td className="py-2.5 font-medium text-[#0F172A] truncate max-w-[130px]">
+                        <td className="py-2.5 font-medium text-[#0F172A] truncate max-w-[120px]">
                           {dept.departmentName}
                         </td>
                         <td className="py-2.5 text-right tabular-nums text-[#334155]">{dept.total}</td>
                         <td className="py-2.5 text-right tabular-nums text-[#B45309] font-medium">{dept.pending}</td>
-                        <td className="py-2.5 text-right tabular-nums text-[#DC2626] font-medium">{dept.urgent}</td>
+                        <td className="py-2.5 text-right tabular-nums text-[#15803D] font-medium">{dept.acknowledged}</td>
+                        <td className="py-2.5 text-right tabular-nums text-[#DC2626] font-medium">{dept.overdue}</td>
                       </tr>
                     ))
                   )}

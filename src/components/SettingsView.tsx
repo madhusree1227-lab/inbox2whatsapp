@@ -859,21 +859,33 @@ export function SettingsView({
                 Connect the organization&apos;s shared Gmail inbox once. Incoming mail is routed automatically to one department and tracked for individual employee acknowledgement.
               </p>
             </div>
-            <span
-              className={`text-xs font-semibold ${
-                companyContext.gmailBackendStatus?.tokenActive
+            {(() => {
+              const label =
+                companyContext.syncingGmail || companyContext.gmailBackendStatus?.syncState === 'syncing'
+                  ? 'Syncing'
+                  : companyContext.gmailBackendStatus?.syncState === 'failed' ||
+                    companyContext.company.gmailMeta.connectionStatus === 'error'
+                  ? 'Failed'
+                  : companyContext.gmailBackendStatus?.tokenActive
+                  ? 'Connected'
+                  : 'Disconnected';
+              const tone =
+                label === 'Connected'
                   ? 'text-[#15803D]'
-                  : companyContext.company.gmailMeta.gmailAddress
-                    ? 'text-[#B45309]'
-                    : 'text-[#64748B]'
-              }`}
-            >
-              {companyContext.gmailBackendStatus?.tokenActive
-                ? 'Active & Encrypted'
-                : companyContext.company.gmailMeta.gmailAddress
-                  ? 'Reconnect Required'
-                  : 'Not Connected'}
-            </span>
+                  : label === 'Syncing'
+                  ? 'text-[#6D28D9]'
+                  : label === 'Failed'
+                  ? 'text-[#DC2626]'
+                  : 'text-[#64748B]';
+              return (
+                <div className="text-right">
+                  <span className={`text-xs font-semibold ${tone}`}>{label}</span>
+                  {companyContext.gmailBackendStatus?.hasRefreshToken && (
+                    <p className="text-[10px] text-[#64748B] mt-0.5">Encrypted auto-refresh active</p>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">

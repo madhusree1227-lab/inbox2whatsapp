@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   buildCompanyAlertId,
   canUserViewAckDetails,
+  computeAcknowledgementReports,
   computeAcknowledgementSummary,
   computeCompanyDashboardKPIs,
   filterCompanyAlerts,
+  getEmployeeAckStatus,
+  isAlertOverdue,
   routeCompanyEmail,
   selectDepartmentRecipients,
 } from './companyRouting';
@@ -314,4 +317,173 @@ test('KPIs and filters track unread, pending, acknowledged, urgent, and departme
   assert.equal(canUserViewAckDetails({ departmentId: 'sales' }, MEMBERS[1], DEPARTMENTS), true); // sales leader
   assert.equal(canUserViewAckDetails({ departmentId: 'hr' }, MEMBERS[1], DEPARTMENTS), false); // sales leader cannot see HR
   assert.equal(canUserViewAckDetails({ departmentId: 'sales' }, MEMBERS[2], DEPARTMENTS), false); // regular member
+});
+
+test('routeCompanyEmail honors Gemini suggestedDepartmentId only when no explicit rule matches', () => {
+  // No explicit rule matches -> valid active AI department suggestion is used
+  const aiRouted = routeCompanyEmail(
+    {
+      gmailMessageId: 'ai1',
+      sender: 'Candidate',
+      senderEmail: 'jane@example.com',
+      subject: 'Question about onboarding documents',
+      classification: 'IMPORTANT',
+      isSpam: false,
+      suggestedDepartmentId: 'hr',
+      suggestedDepartmentReason: 'Onboarding inquiry belongs to HR.',
+    },
+    DEPARTMENTS,
+    RULES,
+    MEMBERS,
+    { defaultDepartmentId: 'support' }
+  );
+  assert.equal(aiRouted.departmentId, 'hr');
+  assert.equal(aiRouted.matchedRuleId, '');
+  assert.match(aiRouted.routeReason, /AI classified/);
+
+  // Explicit rule still takes precedence over AI suggestion
+  const ruleWins = routeCompanyEmail(
+    {
+      gmailMessageId: 'ai2',
+      sender: 'Buyer',
+      senderEmail: 'buyer@bigclient.com',
+      subject: 'Need quote',
+      classification: 'IMPORTANT',
+      isSpam: false,
+      suggestedDepartmentId: 'hr',
+    },
+    DEPARTMENTS,
+    RULES,
+    MEMBERS,
+    { defaultDepartmentId: 'support' }
+  );
+  assert.equal(ruleWins.departmentId, 'sales');
+  assert.equal(ruleWins.matchedRuleId, 'r_sales_kw');
+
+  // Invalid / unknown AI department ID safely falls back to default department
+  const fallback = routeCompanyEmail(
+    {
+      gmailMessageId: 'ai3',
+      sender: 'User',
+      senderEmail: 'u@example.com',
+      subject: 'General inquiry',
+      classification: 'NORMAL',
+      isSpam: false,
+      suggestedDepartmentId: 'nonexistent_dept',
+    },
+    DEPARTMENTS,
+    RULES,
+    MEMBERS,
+    { defaultDepartmentId: 'support' }
+  );
+  assert.equal(fallback.departmentId, 'support');
+});
+
+test('overdue statuses and department/employee acknowledgement reports isolate every employee', () => {
+  const receivedAt = '2026-12-27T00:00:00.000Z';
+  const nowMs = new Date('2026-12-28T10:00:00.000Z').getTime(); // 34h later -> CRITICAL & IMPORTANT overdue
+  const freshAt = '2026-12-28T09:00:00.000Z'; // 1h ago -> pending
+
+  const alerts: CompanyMailAlert[] = [
+    {
+      alertId: 'msg_old',
+      companyId: 'co1',
+      gmailMessageId: 'old1',
+      threadId: 't1',
+      sender: 'Client',
+      senderEmail: 'c@bigclient.com',
+      subject: 'Urgent contract issue',
+      bodyPreview: '',
+      bodyText: '',
+      receivedAt,
+      priority: 'CRITICAL',
+      importanceScore: 95,
+      urgency: 'critical',
+      aiSummary: '',
+      actionRequired: '',
+      deadline: '',
+      isSpam: false,
+      spamScore: 0,
+      attachments: [],
+      departmentId: 'sales',
+      departmentName: 'Sales',
+      matchedRuleId: '',
+      matchedRuleName: '',
+      alertRuleOutcome: 'neutral',
+      assignedUserIds: ['u_lead_sales', 'u_mem_sales'],
+      readByUserIds: ['u_mem_sales'],
+      acknowledgedUserIds: ['u_lead_sales'], // ONLY Sam acknowledged — Mia must remain overdue!
+      acknowledgedCount: 1,
+      pendingCount: 1,
+      whatsappDispatchStatus: 'sent',
+      emailDispatchStatus: 'skipped',
+    },
+    {
+      alertId: 'msg_fresh',
+      companyId: 'co1',
+      gmailMessageId: 'fresh1',
+      threadId: 't2',
+      sender: 'HR',
+      senderEmail: 'hr@acme.com',
+      subject: 'Policy reminder',
+      bodyPreview: '',
+      bodyText: '',
+      receivedAt: freshAt,
+      priority: 'IMPORTANT',
+      importanceScore: 70,
+      urgency: 'medium',
+      aiSummary: '',
+      actionRequired: '',
+      deadline: '',
+      isSpam: false,
+      spamScore: 0,
+      attachments: [],
+      departmentId: 'hr',
+      departmentName: 'HR',
+      matchedRuleId: '',
+      matchedRuleName: '',
+      alertRuleOutcome: 'neutral',
+      assignedUserIds: ['u_admin'],
+      readByUserIds: [],
+      acknowledgedUserIds: [],
+      acknowledgedCount: 0,
+      pendingCount: 1,
+      whatsappDispatchStatus: 'skipped',
+      emailDispatchStatus: 'skipped',
+    },
+  ];
+
+  // Strict per-employee status isolation
+  assert.equal(getEmployeeAckStatus(alerts[0], 'u_lead_sales', nowMs), 'acknowledged');
+  assert.equal(getEmployeeAckStatus(alerts[0], 'u_mem_sales', nowMs), 'overdue');
+  assert.equal(getEmployeeAckStatus(alerts[1], 'u_admin', nowMs), 'pending');
+  assert.equal(isAlertOverdue(alerts[0], nowMs), true);
+  assert.equal(isAlertOverdue(alerts[1], nowMs), false);
+
+  const overdueFiltered = filterCompanyAlerts(
+    alerts,
+    { departmentId: 'ALL', priority: 'ALL', ackStatus: 'OVERDUE', dateRange: 'ALL', searchQuery: '' },
+    'u_mem_sales',
+    nowMs
+  );
+  assert.deepEqual(overdueFiltered.map((a) => a.alertId), ['msg_old']);
+
+  const kpis = computeCompanyDashboardKPIs(alerts, DEPARTMENTS, 'u_admin', nowMs);
+  assert.equal(kpis.overdueAcknowledgements, 1);
+
+  const reports = computeAcknowledgementReports(alerts, DEPARTMENTS, MEMBERS, [], nowMs);
+  const salesDept = reports.byDepartment.find((d) => d.departmentId === 'sales');
+  assert.equal(salesDept?.acknowledged, 1);
+  assert.equal(salesDept?.overdue, 1);
+  assert.equal(salesDept?.pending, 0);
+
+  const samRow = reports.byEmployee.find((e) => e.userId === 'u_lead_sales');
+  const miaRow = reports.byEmployee.find((e) => e.userId === 'u_mem_sales');
+  const adminRow = reports.byEmployee.find((e) => e.userId === 'u_admin');
+  assert.equal(samRow?.acknowledged, 1);
+  assert.equal(samRow?.overdue, 0);
+  assert.equal(miaRow?.acknowledged, 0);
+  assert.equal(miaRow?.overdue, 1);
+  assert.equal(adminRow?.pending, 1);
+  assert.equal(adminRow?.overdue, 0);
 });

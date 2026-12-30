@@ -188,5 +188,8 @@ test('computeRecipientDashboardStats summarizes employees, departments, and What
     whatsappSent: 1,
     whatsappFailed: 1,
     whatsappSkipped: 0,
+    emailSent: 1,
+    emailFailed: 0,
+    emailSkipped: 0,
   });
 });
