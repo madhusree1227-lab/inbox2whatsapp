@@ -131,6 +131,7 @@ interface SettingsViewProps {
   onDeleteAllData: () => Promise<void>;
   onLogout: () => void;
   isAdmin?: boolean;
+  adminConfigured?: boolean;
   adminDiagnostics?: WhatsAppAdminDiagnosticsReport | null;
   adminDiagBusy?: boolean;
   adminDiagError?: string | null;
@@ -172,6 +173,7 @@ export function SettingsView({
   onDeleteAllData,
   onLogout,
   isAdmin = false,
+  adminConfigured = true,
   adminDiagnostics = null,
   adminDiagBusy = false,
   adminDiagError = null,
@@ -394,9 +396,16 @@ export function SettingsView({
         {whatsappState?.status !== 'connected' && (
           <div className="p-4 rounded-xl bg-[#F8F7FC] border border-[#DDD6FE] space-y-3.5">
             {!isAdmin ? (
-              <p className="text-xs text-[#475569] leading-relaxed">
-                <strong>Administrator access required:</strong> Only an authorized administrator can generate a WhatsApp Phone Number Pairing Code. Ask your workspace admin to link the primary WhatsApp number.
-              </p>
+              adminConfigured ? (
+                <p className="text-xs text-[#475569] leading-relaxed">
+                  <strong>Administrator access required:</strong> Only an authorized administrator can generate a WhatsApp Phone Number Pairing Code. Ask your workspace admin to link the primary WhatsApp number.
+                </p>
+              ) : (
+                <p className="text-xs text-[#78350F] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg p-3 leading-relaxed">
+                  <strong>Administrator access is not configured yet:</strong> Set the server-side{' '}
+                  <code className="font-mono bg-[#FEF3C7] px-1 py-0.5 rounded">ADMIN_EMAILS</code> environment variable to your verified administrator email address, restart the server, and reload this page to unlock WhatsApp Phone Number Pairing Code linking.
+                </p>
+              )
             ) : (
               <>
                 <div className="space-y-1">

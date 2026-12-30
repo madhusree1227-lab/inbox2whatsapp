@@ -1499,7 +1499,12 @@ export default function App() {
   const handleRequestPairingCode = async (phoneNumber: string) => {
     if (!user?.emailVerified) return;
     if (!adminAccess?.isAdmin) {
-      showToast('error', 'Administrator access is required to generate a WhatsApp pairing code.');
+      showToast(
+        'error',
+        adminAccess?.configured
+          ? 'Administrator access is required to generate a WhatsApp pairing code.'
+          : 'Administrator access is not configured yet. Set ADMIN_EMAILS in server environment variables and restart.'
+      );
       return;
     }
     setPairingBusy(true);
@@ -2516,6 +2521,7 @@ export default function App() {
                 onTestPush={handleTestPush}
                 onTestSound={handleTestSound}
                 isAdmin={Boolean(adminAccess?.isAdmin)}
+                adminConfigured={Boolean(adminAccess?.configured)}
                 adminDiagnostics={adminDiagnostics}
                 adminDiagBusy={adminDiagBusy}
                 adminDiagError={adminDiagError}
