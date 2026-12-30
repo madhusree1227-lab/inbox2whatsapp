@@ -231,7 +231,7 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
 
   if (!isAdminUser(user)) {
     res.status(403).json({
-      error: 'Administrator access is required for WhatsApp diagnostics.',
+      error: 'Administrator access is required for this action.',
       code: 'FORBIDDEN_ADMIN_ONLY',
     });
     return;

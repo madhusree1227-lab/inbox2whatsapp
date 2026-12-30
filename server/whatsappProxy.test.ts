@@ -11,6 +11,7 @@ import {
   getWhatsAppStatus,
   getWorkerRequestTimeoutMs,
   normalizeWorkerUrl,
+  requestWhatsAppPairingCode,
   sendWhatsAppMessage,
 } from './whatsappProxy';
 
@@ -375,12 +376,14 @@ test('getWorkerRequestTimeoutMs uses safe defaults and respects WHATSAPP_WORKER_
     delete process.env.WHATSAPP_WORKER_TIMEOUT_MS;
     assert.equal(getWorkerRequestTimeoutMs('status'), 20000);
     assert.equal(getWorkerRequestTimeoutMs('connect'), 35000);
+    assert.equal(getWorkerRequestTimeoutMs('pairing_code'), 125000);
     assert.equal(getWorkerRequestTimeoutMs('disconnect'), 35000);
     assert.equal(getWorkerRequestTimeoutMs('send'), 100000);
 
     process.env.WHATSAPP_WORKER_TIMEOUT_MS = '45000';
     assert.equal(getWorkerRequestTimeoutMs('status'), 45000);
     assert.equal(getWorkerRequestTimeoutMs('connect'), 45000);
+    assert.equal(getWorkerRequestTimeoutMs('pairing_code'), 125000);
     assert.equal(getWorkerRequestTimeoutMs('send'), 100000);
 
     process.env.WHATSAPP_WORKER_TIMEOUT_MS = '500';
@@ -479,3 +482,71 @@ test('getWhatsAppAdminDiagnostics sends X-Admin-Request header, returns worker p
   }
 });
 
+test('requestWhatsAppPairingCode forwards phoneNumber, strips QR output, and redacts secret on error', async () => {
+  let mode: 'ok' | 'fail' = 'ok';
+  let capturedBody = '';
+  let capturedPath = '';
+  let capturedUserIdHeader: string | string[] | undefined;
+  const secret = 'p'.repeat(40);
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      capturedPath = req.url || '';
+      capturedUserIdHeader = req.headers['x-user-id'];
+      capturedBody = Buffer.concat(chunks).toString('utf8');
+      if (mode === 'fail') {
+        res.writeHead(504, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Browser timed out ${secret}` }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: 'pairing_code_ready',
+          authMode: 'pairing_code',
+          pairingCode: 'ABCD1234',
+          pairingCodeExpiresAt: '2026-12-30T00:00:00.000Z',
+          pairingPhoneMasked: '+1******2671',
+          qrCodeDataUrl: 'data:image/png;base64,SHOULD_BE_STRIPPED',
+          message: 'Enter pairing code on WhatsApp Mobile.',
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+
+  try {
+    process.env.WHATSAPP_SERVICE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.WHATSAPP_SERVICE_SECRET = secret;
+
+    const ok = await requestWhatsAppPairingCode('admin_uid_1', '14155552671');
+    assert.equal(capturedPath, '/internal/whatsapp/pairing-code');
+    assert.equal(capturedUserIdHeader, 'admin_uid_1');
+    assert.deepEqual(JSON.parse(capturedBody), { userId: 'admin_uid_1', phoneNumber: '14155552671' });
+    assert.equal(ok.status, 'pairing_code_ready');
+    assert.equal(ok.authMode, 'pairing_code');
+    assert.equal(ok.pairingCode, 'ABCD1234');
+    assert.equal(ok.pairingPhoneMasked, '+1******2671');
+    assert.equal(ok.qrCodeDataUrl, null);
+
+    mode = 'fail';
+    const failed = await requestWhatsAppPairingCode('admin_uid_1', '14155552671');
+    assert.equal(failed.status, 'error');
+    assert.equal(failed.qrCodeDataUrl, null);
+    assert.equal(failed.pairingCode, null);
+    assert.equal((failed.error || '').includes(secret), false);
+    assert.match(failed.error || '', /HTTP 504/);
+  } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

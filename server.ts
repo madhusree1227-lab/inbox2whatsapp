@@ -22,6 +22,7 @@ import {
   getWhatsAppQr,
   getWhatsAppStatus,
   migrateLegacyWhatsAppSession,
+  requestWhatsAppPairingCode,
   sendWhatsAppMessage,
 } from './server/whatsappProxy';
 import {
@@ -33,7 +34,7 @@ import {
   unregisterUserSubscription,
   validatePushSubscriptionInput,
 } from './server/pushService';
-import { validateRecipientPhone } from './src/utils/phone';
+import { validatePairingPhone, validateRecipientPhone } from './src/utils/phone';
 import { isValidPushEndpointUrl } from './src/utils/pushNotifications';
 import {
   deleteCompanyGmailToken,
@@ -108,6 +109,17 @@ const whatsappUserLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many WhatsApp requests for your account. Please wait a moment.' },
 });
+
+const whatsappPairingLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 5,
+  keyGenerator: perUserKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Pairing code rate limit reached (max 5 requests per 10 minutes). Please wait before retrying.' },
+});
+
+const inFlightPairingUsers = new Set<string>();
 
 const pushUserLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -388,12 +400,65 @@ app.post(
   }
 );
 
+const pairingCodeSchema = z.object({
+  phoneNumber: z.string().trim().min(7).max(32),
+});
+
+app.post(
+  '/api/whatsapp/pairing-code',
+  verifyFirebaseAuth,
+  requireAdmin,
+  whatsappPairingLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = pairingCodeSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid primary WhatsApp number including country code.' });
+      return;
+    }
+    const phoneCheck = validatePairingPhone(parsed.data.phoneNumber);
+    if (!phoneCheck.valid) {
+      res.status(400).json({ error: phoneCheck.error || 'Invalid phone number.' });
+      return;
+    }
+
+    const uid = req.authUser!.uid;
+    if (inFlightPairingUsers.has(uid)) {
+      res.status(409).json({ error: 'A pairing code request is already in progress. Please wait.' });
+      return;
+    }
+
+    inFlightPairingUsers.add(uid);
+    try {
+      await maybeMigrateLegacyWhatsApp(req);
+      const state = await requestWhatsAppPairingCode(uid, phoneCheck.normalized);
+      if (state.status === 'error') {
+        const isTimeout = /timed out|timeout/i.test(state.error || '');
+        const isConflict = /already connected|already in progress|already authenticated/i.test(state.error || '');
+        const code = isConflict ? 409 : isTimeout ? 504 : state.mode === 'unconfigured' ? 503 : 502;
+        res.status(code).json(state);
+        return;
+      }
+      res.json(state);
+    } finally {
+      inFlightPairingUsers.delete(uid);
+    }
+  }
+);
+
 app.get(
   '/api/whatsapp/status',
   verifyFirebaseAuth,
   async (req: AuthenticatedRequest, res: Response) => {
     await maybeMigrateLegacyWhatsApp(req);
     const state = await getWhatsAppStatus(req.authUser!.uid);
+    if (state.pairingCode && !isAdminUser(req.authUser)) {
+      res.json({
+        ...state,
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+      });
+      return;
+    }
     res.json(state);
   }
 );

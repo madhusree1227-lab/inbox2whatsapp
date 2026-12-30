@@ -146,6 +146,48 @@ export async function connectWhatsAppApi(firebaseIdToken: string): Promise<Whats
   return apiRequest('/api/whatsapp/connect', firebaseIdToken, { method: 'POST', body: {} });
 }
 
+export async function requestWhatsAppPairingCodeApi(
+  firebaseIdToken: string,
+  phoneNumber: string
+): Promise<WhatsAppLiveState> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 135000);
+  try {
+    const res = await fetch('/api/whatsapp/pairing-code', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${firebaseIdToken}`,
+      },
+      body: JSON.stringify({ phoneNumber }),
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const code = typeof data.code === 'string' ? data.code : undefined;
+    if (res.status === 401 || (res.status === 403 && (code === 'EMAIL_NOT_VERIFIED' || code === 'FORBIDDEN_CROSS_USER'))) {
+      throw new ApiAuthError(
+        String(data.error || 'Authentication expired. Please sign in again.'),
+        code
+      );
+    }
+    if (!res.ok) {
+      throw new Error(String(data.error || data.message || `Pairing code request failed (${res.status})`));
+    }
+    return data as unknown as WhatsAppLiveState;
+  } catch (err) {
+    if (err instanceof ApiAuthError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(
+        'Timed out waiting for WhatsApp pairing code. If the browser is still starting up, check admin diagnostics.'
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function disconnectWhatsAppApi(
   firebaseIdToken: string,
   logout = false
