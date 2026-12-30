@@ -290,10 +290,11 @@ async function probeWorkerHealth(baseUrl: string): Promise<string | null> {
   }
 }
 
-export type WorkerOperation = 'status' | 'connect' | 'disconnect' | 'send';
+export type WorkerOperation = 'status' | 'connect' | 'pairing_code' | 'disconnect' | 'send';
 
 export function getWorkerRequestTimeoutMs(operation: WorkerOperation): number {
   if (operation === 'send') return 100000;
+  if (operation === 'pairing_code') return 125000;
   const rawOverride = Number(process.env.WHATSAPP_WORKER_TIMEOUT_MS);
   if (Number.isFinite(rawOverride) && rawOverride >= 10000) {
     return Math.min(120000, Math.floor(rawOverride));
@@ -445,10 +446,14 @@ export async function connectWhatsApp(userId: string): Promise<WhatsAppLiveState
       available: true,
       mode: 'external_service',
       status: data.status || 'connecting',
+      authMode: data.authMode === 'pairing_code' ? 'pairing_code' : 'qr',
       hibernated: Boolean(data.hibernated),
       hasPersistedSession: Boolean(data.hasPersistedSession),
-      qrCodeDataUrl: data.qrCodeDataUrl || null,
-      qrExpiresAt: data.qrExpiresAt || null,
+      qrCodeDataUrl: data.authMode === 'pairing_code' ? null : data.qrCodeDataUrl || null,
+      qrExpiresAt: data.authMode === 'pairing_code' ? null : data.qrExpiresAt || null,
+      pairingCode: data.status === 'pairing_code_ready' ? data.pairingCode || null : null,
+      pairingCodeExpiresAt: data.status === 'pairing_code_ready' ? data.pairingCodeExpiresAt || null : null,
+      pairingPhoneMasked: data.pairingPhoneMasked || null,
       accountName: data.accountName || null,
       accountPhone: data.accountPhone || null,
       connectedAt: data.connectedAt || null,
@@ -473,6 +478,64 @@ export async function connectWhatsApp(userId: string): Promise<WhatsAppLiveState
   }
 }
 
+export async function requestWhatsAppPairingCode(
+  userId: string,
+  phoneNumber: string
+): Promise<WhatsAppLiveState> {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.configured) return unconfiguredState(undefined, cfg.configError);
+  if (cfg.configError) return unconfiguredState(cfg.configError, cfg.configError);
+
+  try {
+    const data = await callWorker<Partial<WhatsAppLiveState>>('/internal/whatsapp/pairing-code', {
+      method: 'POST',
+      userId,
+      body: { userId, phoneNumber },
+      timeoutMs: getWorkerRequestTimeoutMs('pairing_code'),
+    });
+    return {
+      available: true,
+      mode: 'external_service',
+      status: data.status || 'pairing_code_ready',
+      authMode: 'pairing_code',
+      hibernated: Boolean(data.hibernated),
+      hasPersistedSession: Boolean(data.hasPersistedSession),
+      // Never return QR codes in pairing-code mode.
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+      pairingCode: data.status === 'pairing_code_ready' ? data.pairingCode || null : null,
+      pairingCodeExpiresAt: data.status === 'pairing_code_ready' ? data.pairingCodeExpiresAt || null : null,
+      pairingPhoneMasked: data.pairingPhoneMasked || null,
+      accountName: data.accountName || null,
+      accountPhone: data.accountPhone || null,
+      connectedAt: data.connectedAt || null,
+      lastActiveAt: data.lastActiveAt || null,
+      message:
+        data.message ||
+        'Enter this pairing code in WhatsApp Mobile → Linked Devices → Link a device → Link with phone number instead.',
+      error: data.error || null,
+    };
+  } catch (err) {
+    return {
+      available: true,
+      mode: 'external_service',
+      status: 'error',
+      authMode: 'pairing_code',
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+      pairingCode: null,
+      pairingCodeExpiresAt: null,
+      pairingPhoneMasked: null,
+      accountName: null,
+      accountPhone: null,
+      connectedAt: null,
+      lastActiveAt: null,
+      message: 'Failed to request WhatsApp pairing code.',
+      error: redactSecret(err instanceof Error ? err.message : String(err), cfg.secret),
+    };
+  }
+}
+
 export async function getWhatsAppStatus(userId: string): Promise<WhatsAppLiveState> {
   const cfg = getWhatsAppConfig();
   if (!cfg.configured) return unconfiguredState(undefined, cfg.configError);
@@ -483,14 +546,20 @@ export async function getWhatsAppStatus(userId: string): Promise<WhatsAppLiveSta
       `/internal/whatsapp/status?userId=${encodeURIComponent(userId)}`,
       { method: 'GET', userId }
     );
+    const isPairingMode = data.authMode === 'pairing_code';
+    const showCode = isPairingMode && data.status === 'pairing_code_ready';
     return {
       available: true,
       mode: 'external_service',
       status: data.status || 'disconnected',
+      authMode: isPairingMode ? 'pairing_code' : 'qr',
       hibernated: Boolean(data.hibernated),
       hasPersistedSession: Boolean(data.hasPersistedSession),
-      qrCodeDataUrl: data.qrCodeDataUrl || null,
-      qrExpiresAt: data.qrExpiresAt || null,
+      qrCodeDataUrl: isPairingMode ? null : data.qrCodeDataUrl || null,
+      qrExpiresAt: isPairingMode ? null : data.qrExpiresAt || null,
+      pairingCode: showCode ? data.pairingCode || null : null,
+      pairingCodeExpiresAt: showCode ? data.pairingCodeExpiresAt || null : null,
+      pairingPhoneMasked: isPairingMode ? data.pairingPhoneMasked || null : null,
       accountName: data.accountName || null,
       accountPhone: data.accountPhone || null,
       connectedAt: data.connectedAt || null,
@@ -524,6 +593,16 @@ export async function getWhatsAppQr(userId: string): Promise<{
   error: string | null;
 }> {
   const state = await getWhatsAppStatus(userId);
+  if (state.authMode === 'pairing_code') {
+    return {
+      available: state.available,
+      status: state.status,
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+      message: state.error || state.message,
+      error: state.error,
+    };
+  }
   return {
     available: state.available,
     status: state.status,
@@ -552,6 +631,9 @@ export async function disconnectWhatsApp(userId: string, logout = false): Promis
       status: data.status || 'disconnected',
       qrCodeDataUrl: null,
       qrExpiresAt: null,
+      pairingCode: null,
+      pairingCodeExpiresAt: null,
+      pairingPhoneMasked: null,
       accountName: null,
       accountPhone: null,
       connectedAt: null,

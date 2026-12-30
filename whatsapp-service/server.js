@@ -50,6 +50,11 @@ const SESSION_DIR = path.resolve(
 const RUNTIME_BASE_DIR = path.resolve(process.env.WA_RUNTIME_DIR || '/tmp/wa-runtime');
 const QR_TTL_MS = 60 * 1000;
 const QR_MAX_RETRIES = 6; // an unscanned browser is closed after a few minutes
+const PAIRING_CODE_INTERVAL_MS = 180000; // WhatsApp default 3-minute interval passed to requestPairingCode
+const PAIRING_CALL_TIMEOUT_MS = 30000;
+const PAIRING_COOLDOWN_MS = 15 * 1000;
+const PAIRING_RATE_WINDOW_MS = 10 * 60 * 1000;
+const PAIRING_RATE_MAX = 5;
 const rawMaxReconnects = Number(process.env.MAX_RECONNECTS || 5);
 const MAX_RECONNECTS = Number.isFinite(rawMaxReconnects) && rawMaxReconnects >= 1 ? Math.min(Math.floor(rawMaxReconnects), 5) : 5;
 const BASE_RECONNECT_DELAY_MS = 15 * 1000;
@@ -172,15 +177,36 @@ async function withLaunchSlot(fn) {
 }
 
 function update(session, status, message, error = null) {
-  Object.assign(session, { status, message, error, qrCodeDataUrl: null, qrExpiresAt: null });
+  Object.assign(session, {
+    status,
+    message,
+    error,
+    qrCodeDataUrl: null,
+    qrExpiresAt: null,
+    ...(status !== 'pairing_code_ready' ? { pairingCode: null, pairingCodeExpiresAt: null } : {}),
+  });
   log(session.userId, `${status}${error ? `: ${error}` : ''}`);
+}
+
+function maskPhoneForLog(rawDigits) {
+  const digits = String(rawDigits || '').replace(/\D/g, '');
+  if (digits.length < 5) return '****';
+  return `+${'*'.repeat(Math.max(3, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function normalizePairingPhone(rawPhone) {
+  const trimmed = String(rawPhone || '').trim();
+  if (!trimmed || /[^0-9+\-().\s]/.test(trimmed)) return null;
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return null;
+  return digits;
 }
 
 function sanitizeDiagText(raw) {
   return String(raw || '')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/(secret|token|authorization|password|cookie|set-cookie|qr|wa\w*key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/(secret|token|authorization|password|cookie|set-cookie|qr|pairing[_-]?code|wa\w*key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
     .replace(/\b(session|active)-[a-zA-Z0-9_-]+/g, '$1-[redacted]')
     .replace(/\+\d[\d\s-]{6,}/g, '[redacted-phone]')
     .replace(/\b\d{10,}\b/g, '[redacted-id]')
@@ -1217,7 +1243,8 @@ function buildChromiumArgs(isLowMemContainer) {
   return args;
 }
 
-function start(userId, attempts = 0) {
+function start(userId, attempts = 0, options = {}) {
+  const authMode = options?.authMode === 'pairing_code' ? 'pairing_code' : 'qr';
   const launchCg = readCgroupMemory();
   const isLowMemContainer = Boolean(
     launchCg && typeof launchCg.maxMb === 'number' && launchCg.maxMb <= 1200
@@ -1227,6 +1254,7 @@ function start(userId, attempts = 0) {
   const session = {
     userId,
     attempts,
+    authMode,
     closed: false,
     stable: false,
     teardownExpected: false,
@@ -1250,11 +1278,18 @@ function start(userId, attempts = 0) {
       domContentLoadedMs: null,
       loadMs: null,
       firstQrMs: null,
+      firstPairingCodeMs: null,
       readyMs: null,
     },
     lastDiagSummary: null,
     lastCrashReason: null,
     client: null,
+    pairingCode: null,
+    pairingCodeExpiresAt: null,
+    pairingPhoneMasked: null,
+    pairingInFlight: false,
+    pairingRequestTimestamps: [],
+    lastPairingRequestAt: 0,
     accountName: null,
     accountPhone: null,
     connectedAt: null,
@@ -1268,7 +1303,13 @@ function start(userId, attempts = 0) {
   };
   sessions.set(userId, session);
   writeUserMeta(userId, { hibernated: false });
-  update(session, 'connecting', 'Initializing WhatsApp Web browser session...');
+  update(
+    session,
+    'connecting',
+    authMode === 'pairing_code'
+      ? 'Initializing WhatsApp Web browser page for phone pairing code...'
+      : 'Initializing WhatsApp Web browser session...'
+  );
   log(
     userId,
     `launch_started attempt=${attempts}/${MAX_RECONNECTS} lowMemMode=${isLowMemContainer} authTimeoutMs=${AUTH_TIMEOUT_MS} protocolTimeoutMs=${PUPPETEER_PROTOCOL_TIMEOUT_MS} chromeOldSpaceMb=${isLowMemContainer ? CHROME_MAX_OLD_SPACE_MB : 'default'} existingChromeProcs=${existingProcs?.count ?? 'unknown'} ${getRuntimeDiag()}`
@@ -1328,9 +1369,13 @@ function start(userId, attempts = 0) {
   session.stderrWatcher.unref?.();
 
   client.on('qr', async (value) => {
+    // Never generate or store QR codes while the session is using Phone Number Pairing Code mode.
+    if (session.authMode === 'pairing_code') {
+      return;
+    }
     try {
       const qrCodeDataUrl = await QRCode.toDataURL(value, { width: 280, margin: 2 });
-      if (session.closed || !['connecting', 'qr_ready'].includes(session.status)) return;
+      if (session.closed || session.authMode === 'pairing_code' || !['connecting', 'qr_ready'].includes(session.status)) return;
       if (session.timings.firstQrMs === null) {
         session.timings.firstQrMs = Date.now() - session.launchStartedAt;
       }
@@ -1338,6 +1383,8 @@ function start(userId, attempts = 0) {
         status: 'qr_ready',
         qrCodeDataUrl,
         qrExpiresAt: new Date(Date.now() + QR_TTL_MS).toISOString(),
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
         message: 'Scan this QR code with WhatsApp → Linked Devices → Link a Device.',
         error: null,
       });
@@ -1347,8 +1394,37 @@ function start(userId, attempts = 0) {
     }
   });
 
+  client.on('code', (rawCode) => {
+    if (session.closed || session.authMode !== 'pairing_code') return;
+    if (['connected', 'disconnected'].includes(session.status)) return;
+    const cleanCode = String(rawCode || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{8}$/.test(cleanCode)) return;
+    const isFirst = session.timings.firstPairingCodeMs === null;
+    if (isFirst) {
+      session.timings.firstPairingCodeMs = Date.now() - session.launchStartedAt;
+    }
+    Object.assign(session, {
+      status: 'pairing_code_ready',
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+      pairingCode: cleanCode,
+      pairingCodeExpiresAt: new Date(Date.now() + PAIRING_CODE_INTERVAL_MS).toISOString(),
+      message:
+        'Enter this pairing code in WhatsApp Mobile → Linked Devices → Link a device → Link with phone number instead.',
+      error: null,
+    });
+    // Never log the pairing code value.
+    log(userId, `${isFirst ? 'pairing_code_ready' : 'pairing_code_refreshed'} elapsedMs=${Date.now() - session.launchStartedAt}`);
+  });
+
   client.on('authenticated', () => {
-    if (!session.closed) update(session, 'connecting', 'Authenticated. Syncing WhatsApp Web session...');
+    if (!session.closed) {
+      session.pairingCode = null;
+      session.pairingCodeExpiresAt = null;
+      update(session, 'connecting', 'Authenticated. Syncing WhatsApp Web session...');
+    }
   });
 
   client.on('change_state', (state) => {
@@ -1410,11 +1486,17 @@ function start(userId, attempts = 0) {
 
   client.on('auth_failure', (reason) => {
     forget(userId);
-    end(session, 'error', 'Authentication failed. Please reconnect and scan a new QR code.', String(reason));
+    const hint =
+      session.authMode === 'pairing_code'
+        ? 'Authentication failed. Request a new pairing code and try again.'
+        : 'Authentication failed. Please reconnect and scan a new QR code.';
+    end(session, 'error', hint, String(reason));
   });
 
   client.on('disconnected', (reason) => {
     session.waState = null;
+    session.pairingCode = null;
+    session.pairingCodeExpiresAt = null;
     if (['LOGOUT', 'UNPAIRED', 'Max qrcode retries reached'].includes(reason)) forget(userId);
     end(session, 'disconnected', `Disconnected (${reason || 'closed'}). Click Connect to try again.`);
   });
@@ -1566,6 +1648,7 @@ function view(session, userId) {
     const hibernated = Boolean(persistedProfile && meta?.hibernated);
     return {
       status: 'disconnected',
+      authMode: 'qr',
       hibernated,
       hasPersistedSession: persistedProfile,
       restarting: false,
@@ -1573,6 +1656,9 @@ function view(session, userId) {
       restartAttempt: 0,
       qrCodeDataUrl: null,
       qrExpiresAt: null,
+      pairingCode: null,
+      pairingCodeExpiresAt: null,
+      pairingPhoneMasked: null,
       accountName: persistedProfile ? meta?.accountName || null : null,
       accountPhone: persistedProfile ? meta?.accountPhone || null : null,
       connectedAt: persistedProfile ? meta?.connectedAt || null : null,
@@ -1588,18 +1674,24 @@ function view(session, userId) {
   clearStaleRestartFlag(session);
   const effectiveStatus = session.restarting ? 'connecting' : session.status;
   const connected = effectiveStatus === 'connected';
+  const isPairingMode = session.authMode === 'pairing_code';
+  const showPairingCode = isPairingMode && effectiveStatus === 'pairing_code_ready' && Boolean(session.pairingCode);
   const restartElapsedSec = session.restartingSince
     ? Math.max(0, Math.round((Date.now() - session.restartingSince) / 1000))
     : 0;
   return {
     status: effectiveStatus,
+    authMode: isPairingMode ? 'pairing_code' : 'qr',
     hibernated: false,
     hasPersistedSession: fs.existsSync(profileDir(session.userId)),
     restarting: Boolean(session.restarting),
     stable: Boolean(session.stable && connected),
     restartAttempt: session.attempts || 0,
-    qrCodeDataUrl: session.qrCodeDataUrl,
-    qrExpiresAt: session.qrExpiresAt,
+    qrCodeDataUrl: isPairingMode ? null : session.qrCodeDataUrl,
+    qrExpiresAt: isPairingMode ? null : session.qrExpiresAt,
+    pairingCode: showPairingCode ? session.pairingCode : null,
+    pairingCodeExpiresAt: showPairingCode ? session.pairingCodeExpiresAt : null,
+    pairingPhoneMasked: isPairingMode ? session.pairingPhoneMasked || null : null,
     accountName: connected ? session.accountName : null,
     accountPhone: connected ? session.accountPhone : null,
     connectedAt: connected ? session.connectedAt : null,
@@ -1623,8 +1715,8 @@ async function hibernateIdleSessionIfNeeded(requestingUserId) {
     .filter((s) => {
       if (s.userId === requestingUserId) return false;
       if (!s.client || s.closed || s.closingPromise) return false;
-      if (s.sendInFlight) return false;
-      if (s.status === 'qr_ready') return false;
+      if (s.sendInFlight || s.pairingInFlight) return false;
+      if (s.status === 'qr_ready' || s.status === 'pairing_code_ready') return false;
       if (s.status === 'connecting' && now - (s.launchStartedAt || now) < 90000) return false;
       return true;
     })
@@ -1840,16 +1932,131 @@ app.get('/internal/whatsapp/diagnostics', (req, res) => {
   });
 });
 
+const pairingRateState = new Map();
+
+function checkPairingRateLimit(userId) {
+  const now = Date.now();
+  const entry = pairingRateState.get(userId) || { timestamps: [], lastAt: 0 };
+  const recent = entry.timestamps.filter((ts) => now - ts < PAIRING_RATE_WINDOW_MS);
+  if (entry.lastAt > 0 && now - entry.lastAt < PAIRING_COOLDOWN_MS) {
+    const waitSec = Math.ceil((PAIRING_COOLDOWN_MS - (now - entry.lastAt)) / 1000);
+    return { allowed: false, waitSec, reason: `Please wait ${waitSec}s before requesting another pairing code.` };
+  }
+  if (recent.length >= PAIRING_RATE_MAX) {
+    const oldest = recent[0];
+    const waitSec = Math.max(1, Math.ceil((PAIRING_RATE_WINDOW_MS - (now - oldest)) / 1000));
+    return {
+      allowed: false,
+      waitSec,
+      reason: `Pairing code rate limit reached (${PAIRING_RATE_MAX} per 10 minutes). Try again in ${waitSec}s.`,
+    };
+  }
+  recent.push(now);
+  pairingRateState.set(userId, { timestamps: recent, lastAt: now });
+  return { allowed: true };
+}
+
+/**
+ * Waits until the existing singleton Puppeteer browser page is initialized and WhatsApp Web
+ * reaches a pairing-ready state (UNPAIRED or UNPAIRED_IDLE) without waiting exclusively for a QR event.
+ */
+async function waitForPageReadyForPairing(session, timeoutMs = AUTH_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && !shuttingDown) {
+    if (session.closed || session.status === 'error') {
+      const detail = session.error || 'WhatsApp Web browser initialization failed before pairing could start.';
+      const isSocketTimeout = /timeout|socket|waiting failed/i.test(detail);
+      return {
+        ok: false,
+        status: isSocketTimeout ? 504 : 503,
+        error: isSocketTimeout
+          ? `${detail} Note: Phone number pairing uses the same Puppeteer browser and socket startup as QR mode and does not fix browser startup timeouts.`
+          : detail,
+      };
+    }
+    if (session.status === 'connected') {
+      return { ok: false, status: 409, error: 'WhatsApp is already connected.' };
+    }
+
+    const client = session.client;
+    const page = client?.pupPage;
+    if (page && !page.isClosed?.()) {
+      const pageState = await Promise.race([
+        page
+          .evaluate(() => {
+            let waSocketState = null;
+            let hasAltLinkingApi = false;
+            try {
+              waSocketState = window.require?.('WAWebSocketModel')?.Socket?.state || null;
+            } catch {
+              waSocketState = null;
+            }
+            try {
+              hasAltLinkingApi = typeof window.require?.('WAWebAltDeviceLinkingApi')?.startAltLinkingFlow === 'function';
+            } catch {
+              hasAltLinkingApi = false;
+            }
+            return {
+              hasDebugVersion: Boolean(window.Debug?.VERSION),
+              waSocketState: typeof waSocketState === 'string' ? waSocketState : null,
+              hasAltLinkingApi,
+            };
+          })
+          .catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2000).unref()),
+      ]);
+
+      if (pageState?.waSocketState === 'CONNECTED' || pageState?.waSocketState === 'SYNCING') {
+        return { ok: false, status: 409, error: 'WhatsApp session is already authenticated and syncing.' };
+      }
+
+      if (
+        pageState?.hasDebugVersion &&
+        pageState?.hasAltLinkingApi &&
+        (pageState.waSocketState === 'UNPAIRED' || pageState.waSocketState === 'UNPAIRED_IDLE')
+      ) {
+        // Give Client.js inject() a brief moment to finish attaching listeners so we never race inject().
+        if (session.initialized) {
+          await Promise.race([
+            session.initialized.catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 4000).unref()),
+          ]);
+        }
+        return { ok: true, pageState };
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  return {
+    ok: false,
+    status: 504,
+    error: `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Puppeteer browser page and WhatsApp Web socket to be ready for pairing. Pairing-code authentication relies on the same browser startup as QR mode and does not fix Puppeteer browser socket timeouts.`,
+  };
+}
+
 app.post('/internal/whatsapp/connect', async (req, res) => {
   const session = await withLock(req.userId, async () => {
     const existing = sessions.get(req.userId);
-    if (existing?.client && !existing.closed) return existing;
+    if (existing?.client && !existing.closed) {
+      if (existing.authMode === 'pairing_code' && existing.status !== 'connected') {
+        existing.authMode = 'qr';
+        existing.pairingCode = null;
+        existing.pairingCodeExpiresAt = null;
+        existing.pairingPhoneMasked = null;
+        if (existing.client.pupPage && !existing.client.pupPage.isClosed?.()) {
+          await existing.client.cancelPairingCode?.().catch(() => {});
+        }
+      }
+      return existing;
+    }
     if (existing) await close(existing);
 
     const hasCapacity = await hibernateIdleSessionIfNeeded(req.userId);
     if (!hasCapacity) return null;
 
-    return start(req.userId);
+    return start(req.userId, 0, { authMode: 'qr' });
   });
   if (!session) {
     return res.status(429).json({
@@ -1857,6 +2064,127 @@ app.post('/internal/whatsapp/connect', async (req, res) => {
     });
   }
   res.json(view(session, req.userId));
+});
+
+app.post('/internal/whatsapp/pairing-code', async (req, res) => {
+  const normalizedPhone = normalizePairingPhone(req.body?.phoneNumber);
+  if (!normalizedPhone) {
+    return res.status(400).json({
+      error: 'Enter a valid primary WhatsApp number including country code (7–15 digits).',
+    });
+  }
+
+  const rateCheck = checkPairingRateLimit(req.userId);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({ error: rateCheck.reason });
+  }
+
+  const prep = await withLock(req.userId, async () => {
+    const existing = sessions.get(req.userId);
+    if (existing?.pairingInFlight) {
+      return { conflict: 'A pairing code request is already in progress. Please wait.' };
+    }
+    if (existing?.status === 'connected' && existing.client && !existing.closed) {
+      return { conflict: 'WhatsApp is already connected. Disconnect or log out first to re-pair.' };
+    }
+
+    let session = existing;
+    if (session?.client && !session.closed) {
+      // Reuse the existing singleton WhatsApp client — never launch a duplicate browser.
+      session.authMode = 'pairing_code';
+      session.qrCodeDataUrl = null;
+      session.qrExpiresAt = null;
+      session.pairingCode = null;
+      session.pairingCodeExpiresAt = null;
+      session.error = null;
+    } else {
+      if (session) await close(session);
+      const hasCapacity = await hibernateIdleSessionIfNeeded(req.userId);
+      if (!hasCapacity) {
+        return {
+          capacityError: `All ${MAX_SESSIONS} active WhatsApp worker slots are currently busy. Please try again in a minute.`,
+        };
+      }
+      session = start(req.userId, 0, { authMode: 'pairing_code' });
+    }
+
+    session.pairingInFlight = true;
+    session.pairingPhoneMasked = maskPhoneForLog(normalizedPhone);
+    return { session };
+  });
+
+  if (prep.conflict) {
+    return res.status(409).json({ error: prep.conflict });
+  }
+  if (prep.capacityError) {
+    return res.status(429).json({ error: prep.capacityError });
+  }
+
+  const { session } = prep;
+  const startedAt = Date.now();
+  try {
+    log(req.userId, `pairing_code_requested phone=${session.pairingPhoneMasked}`);
+    const ready = await waitForPageReadyForPairing(session, AUTH_TIMEOUT_MS);
+    if (!ready.ok) {
+      return res.status(ready.status || 503).json({
+        ...view(session, req.userId),
+        error: ready.error,
+      });
+    }
+
+    if (session.closed || !session.client) {
+      return res.status(409).json({
+        error: 'WhatsApp session closed before pairing code could be requested. Please retry.',
+      });
+    }
+
+    const rawCode = await withTimeout(
+      session.client.requestPairingCode(normalizedPhone, true, PAIRING_CODE_INTERVAL_MS),
+      PAIRING_CALL_TIMEOUT_MS,
+      'WhatsApp pairing code request'
+    );
+    const cleanCode = String(rawCode || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+
+    if (!/^[A-Z0-9]{8}$/.test(cleanCode)) {
+      log(req.userId, `pairing_code_invalid_response elapsedMs=${Date.now() - startedAt}`);
+      return res.status(502).json({
+        ...view(session, req.userId),
+        error: 'WhatsApp Web returned an unexpected pairing code format. Please retry.',
+      });
+    }
+
+    Object.assign(session, {
+      status: 'pairing_code_ready',
+      authMode: 'pairing_code',
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+      pairingCode: cleanCode,
+      pairingCodeExpiresAt: new Date(Date.now() + PAIRING_CODE_INTERVAL_MS).toISOString(),
+      message:
+        'Enter this pairing code in WhatsApp Mobile → Linked Devices → Link a device → Link with phone number instead.',
+      error: null,
+    });
+    if (session.timings.firstPairingCodeMs === null) {
+      session.timings.firstPairingCodeMs = Date.now() - session.launchStartedAt;
+    }
+    // Never log the pairing code value itself.
+    log(req.userId, `pairing_code_issued elapsedMs=${Date.now() - startedAt} phone=${session.pairingPhoneMasked}`);
+    return res.json(view(session, req.userId));
+  } catch (err) {
+    const msg = sanitizeDiagText(err?.message || err || 'Failed to request pairing code.');
+    const isTimeout = err?.code === 'ETIMEDOUT' || /timed out/i.test(msg);
+    log(req.userId, `pairing_code_failed elapsedMs=${Date.now() - startedAt} timeout=${isTimeout}: ${msg}`);
+    return res.status(isTimeout ? 504 : 502).json({
+      ...view(session, req.userId),
+      error: isTimeout
+        ? `Timed out requesting pairing code from WhatsApp Web (${msg}). Please try again.`
+        : `Could not generate pairing code: ${msg}`,
+    });
+  } finally {
+    session.pairingInFlight = false;
+  }
 });
 
 // Safely migrates a legacy Google-sub-keyed LocalAuth directory to the verified Firebase UID.
@@ -1986,12 +2314,15 @@ async function ensureSessionReadyForSend(userId) {
   if (initial?.status === 'connected' && initial.client && !initial.closed && !initial.restarting) {
     return { ok: true, session: initial, resumed: false };
   }
-  if (initial?.status === 'qr_ready') {
+  if (initial?.status === 'qr_ready' || initial?.status === 'pairing_code_ready') {
     return {
       ok: false,
       code: 409,
       status: 'failed',
-      error: 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
+      error:
+        initial.status === 'pairing_code_ready'
+          ? 'Personal WhatsApp session is waiting for pairing code entry. Message was not sent.'
+          : 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
     };
   }
   if (!hasPersistedSession(userId)) {
@@ -2011,10 +2342,13 @@ async function ensureSessionReadyForSend(userId) {
     if (cur?.status === 'connected' && cur.client && !cur.closed && !cur.restarting) {
       return { ready: true, session: cur };
     }
-    if (cur?.status === 'qr_ready') {
+    if (cur?.status === 'qr_ready' || cur?.status === 'pairing_code_ready') {
       return {
         errorCode: 409,
-        error: 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
+        error:
+          cur.status === 'pairing_code_ready'
+            ? 'Personal WhatsApp session is waiting for pairing code entry. Message was not sent.'
+            : 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
       };
     }
     if (!cur || (cur.closed && !cur.restarting) || cur.status === 'disconnected' || cur.status === 'error') {
@@ -2047,12 +2381,15 @@ async function ensureSessionReadyForSend(userId) {
       log(userId, 'auto_resume_ready_on_send');
       return { ok: true, session: latest, resumed: true };
     }
-    if (latest?.status === 'qr_ready') {
+    if (latest?.status === 'qr_ready' || latest?.status === 'pairing_code_ready') {
       return {
         ok: false,
         code: 409,
         status: 'failed',
-        error: 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
+        error:
+          latest.status === 'pairing_code_ready'
+            ? 'Personal WhatsApp session is waiting for pairing code entry. Message was not sent.'
+            : 'Personal WhatsApp session requires QR re-linking. Message was not sent.',
       };
     }
     if (latest && !latest.restarting && (latest.status === 'error' || latest.closed)) {

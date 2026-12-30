@@ -2,7 +2,7 @@ import {
   RefreshCw,
   Send,
   Mail,
-  QrCode,
+  Smartphone,
   ArrowUpRight,
   AlertTriangle,
   ShieldAlert,
@@ -335,8 +335,8 @@ export function DashboardView({
           <p className="text-sm font-semibold text-[#0F172A]">
             {whatsappState?.status === 'connected'
               ? 'Connected'
-              : whatsappState?.status === 'qr_ready'
-              ? 'Waiting for QR Scan'
+              : whatsappState?.status === 'pairing_code_ready'
+              ? 'Pairing Code Ready'
               : whatsappState?.status === 'connecting'
               ? 'Connecting...'
               : whatsappState?.hibernated
@@ -355,7 +355,11 @@ export function DashboardView({
             onClick={() => onNavigate('settings')}
             className="text-xs text-[#6D28D9] hover:underline mt-0.5 whitespace-nowrap"
           >
-            {whatsappState?.status === 'connected' ? 'Manage QR & number' : 'Connect WhatsApp'}
+            {whatsappState?.status === 'connected'
+              ? 'Manage linking & number'
+              : whatsappState?.status === 'pairing_code_ready'
+              ? 'View pairing code'
+              : 'Connect WhatsApp'}
           </button>
         </div>
         <div className="min-w-0">
@@ -497,7 +501,7 @@ export function DashboardView({
               <h2 className="text-base font-semibold text-[#0F172A]">Employees &amp; WhatsApp Delivery</h2>
               <p className="text-xs text-[#64748B]">
                 {companyContext.isCompanyAdmin
-                  ? 'Registered employee recipients routed through the QR-connected WhatsApp account.'
+                  ? 'Registered employee recipients routed through the linked WhatsApp account.'
                   : 'Organization department count and your WhatsApp alert delivery status.'}
               </p>
             </div>
@@ -698,7 +702,7 @@ export function DashboardView({
                   className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-xs font-medium text-[#0F172A]"
                 >
                   <span className="inline-flex items-center gap-2">
-                    <QrCode className="w-4 h-4 text-[#6D28D9]" />
+                    <Smartphone className="w-4 h-4 text-[#6D28D9]" />
                     Settings &amp; Routing
                   </span>
                   <Settings className="w-3.5 h-3.5 text-[#94A3B8]" />
@@ -824,8 +828,8 @@ export function DashboardView({
                   className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-[#E4E1EE] hover:bg-[#F3F0FA] transition-colors text-sm text-[#0F172A]"
                 >
                   <span className="inline-flex items-center gap-2.5 font-medium">
-                    <QrCode className="w-4 h-4 text-[#6D28D9]" />
-                    WhatsApp QR &amp; Settings
+                    <Smartphone className="w-4 h-4 text-[#6D28D9]" />
+                    WhatsApp Pairing &amp; Settings
                   </span>
                   <Settings className="w-4 h-4 text-[#94A3B8]" />
                 </button>
@@ -834,7 +838,7 @@ export function DashboardView({
 
             {whatsappState?.status !== 'connected' && (
               <div className="p-3.5 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-xs text-[#4C1D95] leading-relaxed">
-                WhatsApp Web is not currently linked. Open Settings to view the QR linking setup or check your deployed worker status.
+                WhatsApp Web is not currently linked. Open Settings to connect using a Phone Number Pairing Code or check your deployed worker status.
               </div>
             )}
           </div>

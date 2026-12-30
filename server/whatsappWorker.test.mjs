@@ -399,3 +399,86 @@ test('whatsapp-service /internal/whatsapp/send auto-resumes only when LocalAuth 
   assert.equal(fs.existsSync(path.join(sessionDir, `session-${hibernatedUid}`, 'Default')), true);
   assert.equal(fs.existsSync(path.join(sessionDir, `active-${hibernatedUid}`)), true);
 });
+
+test('whatsapp-service /internal/whatsapp/pairing-code enforces auth, validates phone, and preserves LocalAuth files', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-worker-pairing-'));
+  const sessionDir = path.join(tmpDir, 'sessions');
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+
+  const adminUid = 'adminPairUid01';
+  fs.mkdirSync(path.join(sessionDir, `session-${adminUid}`), { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, `session-${adminUid}`, 'Default'), 'existing-localauth-data');
+
+  const port = await getFreePort();
+  const secret = 'pairing-test-secret-at-least-32-chars-long';
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, [path.resolve(process.cwd(), 'whatsapp-service/server.js')], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      SESSION_DIR: sessionDir,
+      WA_RUNTIME_DIR: runtimeDir,
+      WHATSAPP_SERVICE_SECRET: secret,
+      MAX_SESSIONS: '1',
+      MAX_CONCURRENT_LAUNCHES: '1',
+      PUPPETEER_EXECUTABLE_PATH: path.join(tmpDir, 'missing-chrome'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await waitForHealth(baseUrl);
+
+  // 1. Missing Bearer token -> 401
+  const unauthRes = await fetch(`${baseUrl}/internal/whatsapp/pairing-code`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId: adminUid, phoneNumber: '14155552671' }),
+  });
+  assert.equal(unauthRes.status, 401);
+
+  // 2. Mismatched X-User-Id header -> 403
+  const mismatchRes = await fetch(`${baseUrl}/internal/whatsapp/pairing-code`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'X-User-Id': 'otherUser99',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ userId: adminUid, phoneNumber: '14155552671' }),
+  });
+  assert.equal(mismatchRes.status, 403);
+
+  // 3. Invalid phone number -> 400 (never exposes QR or launches browser)
+  const invalidPhoneRes = await fetch(`${baseUrl}/internal/whatsapp/pairing-code`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'X-User-Id': adminUid,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ userId: adminUid, phoneNumber: '123' }),
+  });
+  assert.equal(invalidPhoneRes.status, 400);
+  const invalidPhoneBody = await invalidPhoneRes.json();
+  assert.match(invalidPhoneBody.error || '', /country code|digits/i);
+
+  // 4. Existing LocalAuth directory remains untouched
+  assert.equal(
+    fs.readFileSync(path.join(sessionDir, `session-${adminUid}`, 'Default'), 'utf8'),
+    'existing-localauth-data'
+  );
+});
+

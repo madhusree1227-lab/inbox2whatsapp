@@ -81,8 +81,8 @@ import {
   fetchAdminWhatsAppDiagnostics,
   fetchHealth,
   fetchWhatsAppStatus,
-  fetchWhatsAppQr,
   isGmailTokenError,
+  requestWhatsAppPairingCodeApi,
   sendTestPushApi,
   sendTestWhatsAppApi,
   sendWhatsAppMessageApi,
@@ -190,6 +190,7 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [lastSyncStats, setLastSyncStats] = useState<GmailSyncStats | null>(null);
   const [whatsappBusy, setWhatsappBusy] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
   const [testingWhatsApp, setTestingWhatsApp] = useState(false);
   const [lastTestResult, setLastTestResult] = useState<WhatsAppTestResult | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -704,21 +705,14 @@ export default function App() {
     clearWorkspaceState();
   }, [clearWorkspaceState]);
 
-  // Fetch fresh WhatsApp status (and QR if waiting)
-  const loadLiveWhatsAppWithQr = useCallback(async (token: string) => {
+  // Fetch fresh WhatsApp status (never requests QR images in the frontend)
+  const loadLiveWhatsAppStatus = useCallback(async (token: string) => {
     const next = await fetchWhatsAppStatus(token);
-    if (next.status === 'qr_ready' && !next.qrCodeDataUrl) {
-      const qrResp = await fetchWhatsAppQr(token).catch(() => null);
-      if (qrResp?.qrCodeDataUrl) {
-        return {
-          ...next,
-          qrCodeDataUrl: qrResp.qrCodeDataUrl,
-          qrExpiresAt: qrResp.qrExpiresAt || next.qrExpiresAt,
-          message: qrResp.message || next.message,
-        };
-      }
-    }
-    return next;
+    return {
+      ...next,
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+    };
   }, []);
 
   const dispatchEmailNotification = useCallback(
@@ -751,7 +745,7 @@ export default function App() {
           Boolean(whatsappState?.hibernated || whatsappState?.hasPersistedSession);
         if (!canSendOrResume) return;
       } else {
-        const live = await loadLiveWhatsAppWithQr(token).catch(() => null);
+        const live = await loadLiveWhatsAppStatus(token).catch(() => null);
         if (live) setWhatsAppState(live);
         const canSendOrResume =
           live?.status === 'connected' || Boolean(live?.hibernated || live?.hasPersistedSession);
@@ -821,7 +815,7 @@ export default function App() {
       });
 
       if (sendResult.resumed || (sendResult.confirmed && whatsappState?.status !== 'connected')) {
-        loadLiveWhatsAppWithQr(token)
+        loadLiveWhatsAppStatus(token)
           .then(setWhatsAppState)
           .catch(() => {});
       }
@@ -855,7 +849,7 @@ export default function App() {
       }
     },
     [
-      loadLiveWhatsAppWithQr,
+      loadLiveWhatsAppStatus,
       notifications,
       showToast,
       whatsappState?.accountPhone,
@@ -1229,12 +1223,12 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [settings?.syncPreferences.autoSyncEnabled, settings?.syncPreferences.intervalMinutes, gmailToken, user?.emailVerified, handleSyncNow]);
 
-  // Fetch fresh WhatsApp status (and QR if waiting) whenever Settings opens
+  // Fetch fresh WhatsApp status whenever Settings opens
   useEffect(() => {
     if (!user?.emailVerified || activeView !== 'settings') return;
     let cancelled = false;
     void requireIdToken()
-      .then((idToken) => loadLiveWhatsAppWithQr(idToken))
+      .then((idToken) => loadLiveWhatsAppStatus(idToken))
       .then((next) => {
         if (!cancelled) setWhatsAppState(next);
       })
@@ -1262,15 +1256,20 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [user?.emailVerified, activeView, handleAuthExpiry, loadLiveWhatsAppWithQr, requireIdToken]);
+  }, [user?.emailVerified, activeView, handleAuthExpiry, loadLiveWhatsAppStatus, requireIdToken]);
 
-  // Poll WhatsApp status gently only while waiting for QR scan / connecting
+  // Poll WhatsApp status gently while waiting for pairing code entry or connecting
   useEffect(() => {
     if (!user?.emailVerified) return;
-    if (whatsappState?.status !== 'qr_ready' && whatsappState?.status !== 'connecting') return;
+    if (
+      whatsappState?.status !== 'pairing_code_ready' &&
+      whatsappState?.status !== 'connecting'
+    ) {
+      return;
+    }
     const timer = window.setInterval(() => {
       void requireIdToken()
-        .then((idToken) => loadLiveWhatsAppWithQr(idToken))
+        .then((idToken) => loadLiveWhatsAppStatus(idToken))
         .then((next) => {
           setWhatsAppState(next);
           if (next.status === 'connected') {
@@ -1291,7 +1290,7 @@ export default function App() {
         .catch(() => {});
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [whatsappState?.status, user, loadLiveWhatsAppWithQr, requireIdToken, showToast]);
+  }, [whatsappState?.status, user, loadLiveWhatsAppStatus, requireIdToken, showToast]);
 
   const handleOverrideClassification = async (email: EmailRecord, next: EmailClassification) => {
     if (!user || !settings) return;
@@ -1389,7 +1388,7 @@ export default function App() {
     setRetryingId(notif.notificationId);
     try {
       const idToken = await requireIdToken();
-      const live = await loadLiveWhatsAppWithQr(idToken).catch(() => null);
+      const live = await loadLiveWhatsAppStatus(idToken).catch(() => null);
       if (live) setWhatsAppState(live);
       const canAttemptAutoResume = Boolean(live?.hibernated || live?.hasPersistedSession);
       if (live?.status !== 'connected' && !canAttemptAutoResume) {
@@ -1454,7 +1453,7 @@ export default function App() {
         (result.confirmed && live?.status !== 'connected') ||
         (!result.confirmed && /restarting|not connected|disconnected|resuming/i.test(result.error || ''))
       ) {
-        loadLiveWhatsAppWithQr(idToken)
+        loadLiveWhatsAppStatus(idToken)
           .then(setWhatsAppState)
           .catch(() => {});
       }
@@ -1484,7 +1483,7 @@ export default function App() {
         console.warn('Unable to persist WhatsApp session metadata right now:', err);
       });
       if (next.status === 'service_unconfigured') {
-        showToast('error', 'Deploy whatsapp-service/ and set WHATSAPP_SERVICE_URL to generate a live QR code.');
+        showToast('error', 'Deploy whatsapp-service/ and set WHATSAPP_SERVICE_URL to link WhatsApp with a pairing code.');
       } else if (next.error) {
         showToast('error', next.error);
       } else {
@@ -1497,12 +1496,72 @@ export default function App() {
     }
   };
 
+  const handleRequestPairingCode = async (phoneNumber: string) => {
+    if (!user?.emailVerified) return;
+    if (!adminAccess?.isAdmin) {
+      showToast('error', 'Administrator access is required to generate a WhatsApp pairing code.');
+      return;
+    }
+    setPairingBusy(true);
+    setWhatsAppState((prev) => ({
+      available: prev?.available ?? true,
+      mode: prev?.mode ?? 'external_service',
+      status: 'connecting',
+      authMode: 'pairing_code',
+      hasPersistedSession: prev?.hasPersistedSession,
+      qrCodeDataUrl: null,
+      qrExpiresAt: null,
+      pairingCode: null,
+      pairingCodeExpiresAt: null,
+      pairingPhoneMasked: prev?.pairingPhoneMasked || null,
+      accountName: null,
+      accountPhone: null,
+      connectedAt: null,
+      lastActiveAt: prev?.lastActiveAt ?? null,
+      message: 'Initializing WhatsApp Web browser page for phone pairing code...',
+      error: null,
+    }));
+    try {
+      const idToken = await requireIdToken();
+      const next = await requestWhatsAppPairingCodeApi(idToken, phoneNumber);
+      setWhatsAppState(next);
+      if (next.status === 'pairing_code_ready' && next.pairingCode) {
+        showToast('success', 'Pairing code generated. Enter it in WhatsApp Mobile to link this device.');
+      } else if (next.error) {
+        showToast('error', next.error);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to request WhatsApp pairing code.';
+      setWhatsAppState((prev) => ({
+        available: prev?.available ?? true,
+        mode: prev?.mode ?? 'external_service',
+        status: 'error',
+        authMode: 'pairing_code',
+        hasPersistedSession: prev?.hasPersistedSession,
+        qrCodeDataUrl: null,
+        qrExpiresAt: null,
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+        pairingPhoneMasked: null,
+        accountName: null,
+        accountPhone: null,
+        connectedAt: null,
+        lastActiveAt: prev?.lastActiveAt ?? null,
+        message: 'Failed to generate WhatsApp pairing code.',
+        error: msg,
+      }));
+      handleApiFailure(err, msg);
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
   const handleRefreshWhatsApp = async () => {
     if (!user?.emailVerified) return;
     setWhatsappBusy(true);
     try {
       const idToken = await requireIdToken();
-      const next = await loadLiveWhatsAppWithQr(idToken);
+      const next = await loadLiveWhatsAppStatus(idToken);
       setWhatsAppState(next);
     } catch (err) {
       handleApiFailure(err, 'Unable to refresh WhatsApp status.');
@@ -1555,7 +1614,7 @@ export default function App() {
       return;
     }
 
-    const live = await loadLiveWhatsAppWithQr(idToken).catch(() => null);
+    const live = await loadLiveWhatsAppStatus(idToken).catch(() => null);
     if (live) setWhatsAppState(live);
     const canSendOrResume =
       live?.status === 'connected' || Boolean(live?.hibernated || live?.hasPersistedSession);
@@ -1581,7 +1640,7 @@ export default function App() {
       const result = await sendTestWhatsAppApi(idToken, effectiveTestRecipient);
       setLastTestResult(result);
       if (result.resumed || (result.confirmed && live?.status !== 'connected')) {
-        loadLiveWhatsAppWithQr(idToken)
+        loadLiveWhatsAppStatus(idToken)
           .then(setWhatsAppState)
           .catch(() => {});
       }
@@ -1609,7 +1668,7 @@ export default function App() {
             : 'Test message could not be sent.');
         showToast('error', errText);
         if (/restarting|not connected|disconnected|resuming/i.test(errText)) {
-          loadLiveWhatsAppWithQr(idToken)
+          loadLiveWhatsAppStatus(idToken)
             .then(setWhatsAppState)
             .catch(() => {});
         }
@@ -2434,12 +2493,14 @@ export default function App() {
                 lastTestResult={lastTestResult}
                 syncing={syncing}
                 whatsappBusy={whatsappBusy}
+                pairingBusy={pairingBusy}
                 testingWhatsApp={testingWhatsApp}
                 savingSettings={savingSettings}
                 onSaveSettings={handleSaveSettings}
                 onSyncNow={handleSyncNow}
                 onReconnectGmail={() => void handleConnectGmail()}
                 onConnectWhatsApp={handleConnectWhatsApp}
+                onRequestPairingCode={(phone) => void handleRequestPairingCode(phone)}
                 onRefreshWhatsApp={handleRefreshWhatsApp}
                 onDisconnectWhatsApp={handleDisconnectWhatsApp}
                 onTestWhatsApp={handleTestWhatsApp}

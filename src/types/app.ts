@@ -15,6 +15,7 @@ export type WhatsAppConnectionStatus =
   | 'connected'
   | 'connecting'
   | 'qr_ready'
+  | 'pairing_code_ready'
   | 'disconnected'
   | 'error'
   | 'service_unconfigured';
@@ -108,10 +109,14 @@ export interface WhatsAppLiveState {
   available: boolean;
   mode: 'external_service' | 'embedded_local' | 'unconfigured';
   status: WhatsAppConnectionStatus;
+  authMode?: 'qr' | 'pairing_code';
   hibernated?: boolean;
   hasPersistedSession?: boolean;
   qrCodeDataUrl: string | null;
   qrExpiresAt: string | null;
+  pairingCode?: string | null;
+  pairingCodeExpiresAt?: string | null;
+  pairingPhoneMasked?: string | null;
   accountName: string | null;
   accountPhone: string | null;
   connectedAt: string | null;
