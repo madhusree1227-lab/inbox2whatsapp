@@ -4,6 +4,7 @@ import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import path from 'path';
 import { z } from 'zod';
 import {
+  describeAdminAccessMismatch,
   isAdminUser,
   parseAdminEmails,
   requireAdmin,
@@ -549,10 +550,15 @@ app.post(
 
 // --- Admin-only WhatsApp Worker & Network Diagnostics ---
 app.get('/api/admin/access', verifyFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
-  res.json({
-    isAdmin: isAdminUser(req.authUser),
-    configured: parseAdminEmails().length > 0 || req.authUser?.isAdminClaim === true,
-  });
+  const isAdmin = isAdminUser(req.authUser);
+  const configured = parseAdminEmails().length > 0 || req.authUser?.isAdminClaim === true;
+  if (configured && !isAdmin) {
+    console.warn(
+      '[AdminAccess] Access denied despite configured ADMIN_EMAILS:',
+      describeAdminAccessMismatch(req.authUser)
+    );
+  }
+  res.json({ isAdmin, configured });
 });
 
 const adminDiagSchema = z.object({

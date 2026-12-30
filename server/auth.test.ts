@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { NextFunction, Response } from 'express';
 import {
+  describeAdminAccessMismatch,
   extractLegacyGoogleSubIds,
   findSpoofedUserId,
   isAdminUser,
@@ -224,3 +225,70 @@ test('requireAdmin fails closed when unconfigured and rejects non-admin users wi
     else process.env.ADMIN_EMAILS = prevAdminEmails;
   }
 });
+
+test('parseAdminEmails strips quotes, handles semicolons/newlines, and removes invisible Unicode characters', () => {
+  assert.deepEqual(parseAdminEmails('"Admin@Example.com"'), ['admin@example.com']);
+  assert.deepEqual(parseAdminEmails("'admin@example.com'"), ['admin@example.com']);
+  assert.deepEqual(parseAdminEmails('`admin@example.com`'), ['admin@example.com']);
+  assert.deepEqual(parseAdminEmails('\u201Cadmin@example.com\u201D, \u2018ops@example.com\u2019'), [
+    'admin@example.com',
+    'ops@example.com',
+  ]);
+  assert.deepEqual(parseAdminEmails('admin@example.com;ops@example.com\nlead@example.com'), [
+    'admin@example.com',
+    'ops@example.com',
+    'lead@example.com',
+  ]);
+  assert.deepEqual(parseAdminEmails('\uFEFF\u200Badmin@example.com\u00A0\u2060'), ['admin@example.com']);
+  // Malformed entries must NOT be treated as valid configured emails
+  assert.deepEqual(parseAdminEmails('not-an-email, @missinglocal, missingtld@localhost'), []);
+
+  // Quoted env string matches verified token email cleanly, while unverified or different emails stay denied
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'Admin@Example.com', emailVerified: true, legacyGoogleSubIds: [] },
+      '"admin@example.com"'
+    ),
+    true
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'admin@example.com', emailVerified: false, legacyGoogleSubIds: [] },
+      '"admin@example.com"'
+    ),
+    false
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u2', email: 'other@example.com', emailVerified: true, legacyGoogleSubIds: [] },
+      '"admin@example.com"'
+    ),
+    false
+  );
+});
+
+test('describeAdminAccessMismatch reports accurate non-PII flags deterministically across repeated calls', () => {
+  const user = { uid: 'u1', email: 'other@googlemail.com', emailVerified: true, legacyGoogleSubIds: [] };
+  const raw = '"\u200Bsecret-admin@example.com;ops@example.com"';
+
+  const first = describeAdminAccessMismatch(user, raw);
+  const second = describeAdminAccessMismatch(user, raw);
+  assert.deepEqual(first, second);
+
+  assert.equal(first.rawPresent, true);
+  assert.equal(first.rawHadQuotes, true);
+  assert.equal(first.rawHadSemicolon, true);
+  assert.equal(first.rawHadInvisibleUnicode, true);
+  assert.equal(first.parsedEntryCount, 2);
+  assert.equal(first.tokenEmailPresent, true);
+  assert.equal(first.tokenEmailVerified, true);
+  assert.equal(first.tokenEmailDomainMatches, false);
+  assert.equal(first.tokenEmailHasGooglemail, true);
+  assert.equal(first.isAdminClaim, false);
+  assert.equal(first.exactMatch, false);
+
+  const serialized = JSON.stringify(first);
+  assert.equal(serialized.includes('secret-admin@example.com'), false);
+  assert.equal(serialized.includes('other@googlemail.com'), false);
+});
+

@@ -185,12 +185,33 @@ export function requireGmailAccessToken(req: AuthenticatedRequest, res: Response
   next();
 }
 
+const INVISIBLE_UNICODE_GLOBAL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\u2060\uFEFF]/g;
+const INVISIBLE_UNICODE_TEST_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\u2060\uFEFF]/;
+const SURROUNDING_QUOTES_RE = /^["'`\u2018\u2019\u201C\u201D]+|["'`\u2018\u2019\u201C\u201D]+$/g;
+const STRICT_ADMIN_EMAIL_RE = /^[^\s@"'`;,<>]+@[^\s@"'`;,<>]+\.[^\s@"'`;,<>]+$/;
+
+function normalizeEmailToken(raw: string): string {
+  return raw
+    .replace(/\u00A0/g, ' ')
+    .replace(INVISIBLE_UNICODE_GLOBAL_RE, '')
+    .trim()
+    .replace(SURROUNDING_QUOTES_RE, '')
+    .trim()
+    .toLowerCase();
+}
+
 export function parseAdminEmails(rawEnv: string | undefined = process.env.ADMIN_EMAILS): string[] {
   if (!rawEnv) return [];
-  return rawEnv
-    .split(',')
-    .map((entry) => entry.trim().toLowerCase())
-    .filter((entry) => entry.includes('@') && entry.length <= 254);
+  const cleanedEnv = rawEnv
+    .replace(/\u00A0/g, ' ')
+    .replace(INVISIBLE_UNICODE_GLOBAL_RE, '')
+    .trim()
+    .replace(SURROUNDING_QUOTES_RE, '');
+
+  return cleanedEnv
+    .split(/[,;\n\r]+/)
+    .map((entry) => normalizeEmailToken(entry))
+    .filter((entry) => entry.length <= 254 && STRICT_ADMIN_EMAIL_RE.test(entry));
 }
 
 export function isAdminUser(
@@ -199,10 +220,55 @@ export function isAdminUser(
 ): boolean {
   if (!user || !user.emailVerified) return false;
   if (user.isAdminClaim === true) return true;
-  const normalizedEmail = (user.email || '').trim().toLowerCase();
+  const normalizedEmail = normalizeEmailToken(user.email || '');
   if (!normalizedEmail) return false;
   const allowed = parseAdminEmails(rawAdminEmails);
   return allowed.includes(normalizedEmail);
+}
+
+/**
+ * Returns non-PII structural flags only (never emails, tokens, or secrets)
+ * to diagnose ADMIN_EMAILS mismatches in server logs.
+ */
+export function describeAdminAccessMismatch(
+  user: AuthUserContext | undefined,
+  rawEnv: string | undefined = process.env.ADMIN_EMAILS
+): {
+  rawPresent: boolean;
+  rawLength: number;
+  rawHadQuotes: boolean;
+  rawHadSemicolon: boolean;
+  rawHadInvisibleUnicode: boolean;
+  rawHadWhitespace: boolean;
+  parsedEntryCount: number;
+  tokenEmailPresent: boolean;
+  tokenEmailVerified: boolean;
+  tokenEmailDomainMatches: boolean;
+  tokenEmailHasGooglemail: boolean;
+  isAdminClaim: boolean;
+  exactMatch: boolean;
+} {
+  const raw = rawEnv ?? '';
+  const allowed = parseAdminEmails(rawEnv);
+  const tokenEmail = normalizeEmailToken(user?.email || '');
+  const tokenDomain = tokenEmail.includes('@') ? tokenEmail.split('@')[1] || '' : '';
+  const allowedDomains = new Set(allowed.map((e) => e.split('@')[1] || '').filter(Boolean));
+
+  return {
+    rawPresent: raw.length > 0,
+    rawLength: raw.length,
+    rawHadQuotes: /["'`\u2018\u2019\u201C\u201D]/.test(raw),
+    rawHadSemicolon: raw.includes(';'),
+    rawHadInvisibleUnicode: INVISIBLE_UNICODE_TEST_RE.test(raw) || raw.includes('\u00A0'),
+    rawHadWhitespace: /\s/.test(raw),
+    parsedEntryCount: allowed.length,
+    tokenEmailPresent: tokenEmail.length > 0,
+    tokenEmailVerified: Boolean(user?.emailVerified),
+    tokenEmailDomainMatches: Boolean(tokenDomain && allowedDomains.has(tokenDomain)),
+    tokenEmailHasGooglemail: tokenDomain === 'googlemail.com',
+    isAdminClaim: user?.isAdminClaim === true,
+    exactMatch: Boolean(tokenEmail && allowed.includes(tokenEmail)),
+  };
 }
 
 export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
