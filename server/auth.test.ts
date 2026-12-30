@@ -292,3 +292,79 @@ test('describeAdminAccessMismatch reports accurate non-PII flags deterministical
   assert.equal(serialized.includes('other@googlemail.com'), false);
 });
 
+test('parseAdminEmails handles escaped quotes, key prefix, mailto, JSON array, literal escapes, and bidi chars safely', () => {
+  assert.deepEqual(parseAdminEmails('\\"Admin@Example.com\\"'), ['admin@example.com']);
+  assert.deepEqual(parseAdminEmails('ADMIN_EMAILS="admin@example.com, ops@example.com"'), [
+    'admin@example.com',
+    'ops@example.com',
+  ]);
+  assert.deepEqual(parseAdminEmails('mailto:Admin@Example.com'), ['admin@example.com']);
+  assert.deepEqual(parseAdminEmails('["admin@example.com", "ops@example.com", "admin@example.com"]'), [
+    'admin@example.com',
+    'ops@example.com',
+  ]);
+  assert.deepEqual(parseAdminEmails('admin@example.com\\nops@example.com'), [
+    'admin@example.com',
+    'ops@example.com',
+  ]);
+  assert.deepEqual(parseAdminEmails('\u200E\u00ADadmin@example.com\u200F\u2060'), ['admin@example.com']);
+
+  // Malformed values with =, :, \, [, ], or angle brackets must fail closed (never flip configured=true)
+  assert.deepEqual(parseAdminEmails('bad=value@example.com, foo:bar@example.com, a\\b@example.com'), []);
+  assert.deepEqual(parseAdminEmails('Admin <admin@example.com>'), []);
+});
+
+test('isAdminUser matches verified googlemail.com alias safely while keeping strict rejection for others', () => {
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'owner@googlemail.com', emailVerified: true, legacyGoogleSubIds: [] },
+      'owner@gmail.com'
+    ),
+    true
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'owner@gmail.com', emailVerified: true, legacyGoogleSubIds: [] },
+      'owner@googlemail.com'
+    ),
+    true
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'owner@googlemail.com', emailVerified: false, legacyGoogleSubIds: [] },
+      'owner@gmail.com'
+    ),
+    false
+  );
+  assert.equal(
+    isAdminUser(
+      { uid: 'u2', email: 'other@googlemail.com', emailVerified: true, legacyGoogleSubIds: [] },
+      'owner@gmail.com'
+    ),
+    false
+  );
+  // Dot variants stay fail-closed for matching but are flagged in diagnostics
+  assert.equal(
+    isAdminUser(
+      { uid: 'u1', email: 'first.last@gmail.com', emailVerified: true, legacyGoogleSubIds: [] },
+      'firstlast@gmail.com'
+    ),
+    false
+  );
+
+  const diag = describeAdminAccessMismatch(
+    { uid: 'u1', email: 'first.last@gmail.com', emailVerified: true, legacyGoogleSubIds: [] },
+    'ADMIN_EMAILS=\\"firstlast@gmail.com\\"'
+  );
+  assert.equal(diag.tokenVerified, true);
+  assert.equal(diag.rawHadKeyPrefix, true);
+  assert.equal(diag.rawHadEscapedQuotes, true);
+  assert.equal(diag.gmailDotVariantMatch, true);
+  assert.equal(diag.tokenEmailDomainMatches, true);
+  assert.equal(diag.exactMatch, false);
+  assert.equal(diag.adminEnvConfigured, true);
+  assert.equal(JSON.stringify(diag).includes('first.last'), false);
+  assert.equal(JSON.stringify(diag).includes('firstlast'), false);
+});
+
+

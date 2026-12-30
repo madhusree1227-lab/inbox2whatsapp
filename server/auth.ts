@@ -131,6 +131,11 @@ export async function verifyFirebaseAuth(req: AuthenticatedRequest, res: Respons
     }
 
     if (decoded.email_verified !== true) {
+      console.warn('[Auth] Rejected unverified Firebase account:', {
+        tokenVerified: true,
+        tokenEmailPresent: typeof decoded.email === 'string' && decoded.email.trim().length > 0,
+        tokenEmailVerified: false,
+      });
       res.status(403).json({
         error: 'Please verify your email address before accessing this feature.',
         code: 'EMAIL_NOT_VERIFIED',
@@ -157,6 +162,11 @@ export async function verifyFirebaseAuth(req: AuthenticatedRequest, res: Respons
     next();
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
+    console.warn('[Auth] Firebase ID token verification failed:', {
+      tokenVerified: false,
+      errorCode: code || 'unknown',
+      hasFirebaseProjectIdEnv: Boolean((process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '').trim()),
+    });
     if (code === 'auth/id-token-expired' || code === 'auth/id-token-revoked') {
       res.status(401).json({
         error: 'Your session expired. Please sign in again.',
@@ -185,33 +195,86 @@ export function requireGmailAccessToken(req: AuthenticatedRequest, res: Response
   next();
 }
 
-const INVISIBLE_UNICODE_GLOBAL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\u2060\uFEFF]/g;
-const INVISIBLE_UNICODE_TEST_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\u2060\uFEFF]/;
-const SURROUNDING_QUOTES_RE = /^["'`\u2018\u2019\u201C\u201D]+|["'`\u2018\u2019\u201C\u201D]+$/g;
-const STRICT_ADMIN_EMAIL_RE = /^[^\s@"'`;,<>]+@[^\s@"'`;,<>]+\.[^\s@"'`;,<>]+$/;
+const INVISIBLE_UNICODE_GLOBAL_RE =
+  /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const INVISIBLE_UNICODE_TEST_RE =
+  /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+const SURROUNDING_QUOTES_RE = /^(?:\\["']|["'`\u2018\u2019\u201C\u201D])+|(?:\\["']|["'`\u2018\u2019\u201C\u201D])+$/g;
+const ADMIN_KEY_PREFIX_RE = /^ADMIN_EMAILS\s*=\s*/i;
+const MAILTO_PREFIX_RE = /^mailto:/i;
+const LITERAL_NEWLINE_ESCAPE_RE = /\\[nrt]/g;
+const STRICT_ADMIN_EMAIL_RE = /^[^\s@"'`;,<>=:\\[\]()]+@[^\s@"'`;,<>=:\\[\]()]+\.[^\s@"'`;,<>=:\\[\]()]+$/;
 
 function normalizeEmailToken(raw: string): string {
   return raw
+    .normalize('NFC')
     .replace(/\u00A0/g, ' ')
     .replace(INVISIBLE_UNICODE_GLOBAL_RE, '')
+    .trim()
+    .replace(SURROUNDING_QUOTES_RE, '')
+    .trim()
+    .replace(MAILTO_PREFIX_RE, '')
     .trim()
     .replace(SURROUNDING_QUOTES_RE, '')
     .trim()
     .toLowerCase();
 }
 
-export function parseAdminEmails(rawEnv: string | undefined = process.env.ADMIN_EMAILS): string[] {
+function canonicalizeGoogleEmail(email: string): string {
+  const atIndex = email.indexOf('@');
+  if (atIndex <= 0) return email;
+  const local = email.slice(0, atIndex);
+  const domain = email.slice(atIndex + 1);
+  if (domain === 'googlemail.com') {
+    return `${local}@gmail.com`;
+  }
+  return email;
+}
+
+function stripGmailDots(email: string): string | null {
+  const canonical = canonicalizeGoogleEmail(email);
+  const atIndex = canonical.indexOf('@');
+  if (atIndex <= 0) return null;
+  const domain = canonical.slice(atIndex + 1);
+  if (domain !== 'gmail.com') return null;
+  const local = canonical.slice(0, atIndex).replace(/\./g, '');
+  return `${local}@gmail.com`;
+}
+
+function splitAdminEnvEntries(rawEnv: string | undefined): string[] {
   if (!rawEnv) return [];
-  const cleanedEnv = rawEnv
+  let cleanedEnv = rawEnv
+    .normalize('NFC')
     .replace(/\u00A0/g, ' ')
     .replace(INVISIBLE_UNICODE_GLOBAL_RE, '')
     .trim()
-    .replace(SURROUNDING_QUOTES_RE, '');
+    .replace(SURROUNDING_QUOTES_RE, '')
+    .trim()
+    .replace(ADMIN_KEY_PREFIX_RE, '')
+    .trim()
+    .replace(SURROUNDING_QUOTES_RE, '')
+    .trim()
+    .replace(LITERAL_NEWLINE_ESCAPE_RE, '\n');
+
+  if (cleanedEnv.startsWith('[') && cleanedEnv.endsWith(']')) {
+    cleanedEnv = cleanedEnv.slice(1, -1).trim();
+  }
 
   return cleanedEnv
     .split(/[,;\n\r]+/)
     .map((entry) => normalizeEmailToken(entry))
-    .filter((entry) => entry.length <= 254 && STRICT_ADMIN_EMAIL_RE.test(entry));
+    .filter((entry) => entry.length > 0);
+}
+
+export function parseAdminEmails(rawEnv: string | undefined = process.env.ADMIN_EMAILS): string[] {
+  const tokens = splitAdminEnvEntries(rawEnv);
+  const unique = new Set<string>();
+  for (const entry of tokens) {
+    if (entry.length <= 254 && STRICT_ADMIN_EMAIL_RE.test(entry)) {
+      unique.add(entry);
+    }
+  }
+  return Array.from(unique);
 }
 
 export function isAdminUser(
@@ -222,8 +285,9 @@ export function isAdminUser(
   if (user.isAdminClaim === true) return true;
   const normalizedEmail = normalizeEmailToken(user.email || '');
   if (!normalizedEmail) return false;
+  const canonicalTokenEmail = canonicalizeGoogleEmail(normalizedEmail);
   const allowed = parseAdminEmails(rawAdminEmails);
-  return allowed.includes(normalizedEmail);
+  return allowed.some((entry) => canonicalizeGoogleEmail(entry) === canonicalTokenEmail);
 }
 
 /**
@@ -234,40 +298,74 @@ export function describeAdminAccessMismatch(
   user: AuthUserContext | undefined,
   rawEnv: string | undefined = process.env.ADMIN_EMAILS
 ): {
+  tokenVerified: boolean;
   rawPresent: boolean;
   rawLength: number;
   rawHadQuotes: boolean;
+  rawHadEscapedQuotes: boolean;
   rawHadSemicolon: boolean;
+  rawHadKeyPrefix: boolean;
+  rawHadMailto: boolean;
+  rawHadBrackets: boolean;
+  rawHadAngleBrackets: boolean;
+  rawHadLiteralNewlineEscape: boolean;
   rawHadInvisibleUnicode: boolean;
   rawHadWhitespace: boolean;
   parsedEntryCount: number;
+  invalidEntryCount: number;
   tokenEmailPresent: boolean;
   tokenEmailVerified: boolean;
   tokenEmailDomainMatches: boolean;
   tokenEmailHasGooglemail: boolean;
+  gmailDotVariantMatch: boolean;
   isAdminClaim: boolean;
   exactMatch: boolean;
+  adminEnvConfigured: boolean;
+  hasFirebaseProjectIdEnv: boolean;
+  nodeEnv: string;
 } {
   const raw = rawEnv ?? '';
+  const allTokens = splitAdminEnvEntries(rawEnv);
   const allowed = parseAdminEmails(rawEnv);
+  const invalidEntryCount = Math.max(0, allTokens.length - allowed.length);
   const tokenEmail = normalizeEmailToken(user?.email || '');
-  const tokenDomain = tokenEmail.includes('@') ? tokenEmail.split('@')[1] || '' : '';
-  const allowedDomains = new Set(allowed.map((e) => e.split('@')[1] || '').filter(Boolean));
+  const canonicalTokenEmail = canonicalizeGoogleEmail(tokenEmail);
+  const tokenDomain = canonicalTokenEmail.includes('@') ? canonicalTokenEmail.split('@')[1] || '' : '';
+  const allowedCanonical = allowed.map((e) => canonicalizeGoogleEmail(e));
+  const allowedDomains = new Set(allowedCanonical.map((e) => e.split('@')[1] || '').filter(Boolean));
+  const tokenDotless = stripGmailDots(tokenEmail);
+  const exactMatch = Boolean(tokenEmail && allowedCanonical.includes(canonicalTokenEmail));
+  const gmailDotVariantMatch = Boolean(
+    !exactMatch && tokenDotless && allowedCanonical.some((entry) => stripGmailDots(entry) === tokenDotless)
+  );
+  const isAdminClaim = user?.isAdminClaim === true;
 
   return {
+    tokenVerified: Boolean(user && user.uid),
     rawPresent: raw.length > 0,
     rawLength: raw.length,
     rawHadQuotes: /["'`\u2018\u2019\u201C\u201D]/.test(raw),
+    rawHadEscapedQuotes: /\\["']/.test(raw),
     rawHadSemicolon: raw.includes(';'),
+    rawHadKeyPrefix: /^\s*["'`\u2018\u2019\u201C\u201D]*ADMIN_EMAILS\s*=/i.test(raw),
+    rawHadMailto: /mailto:/i.test(raw),
+    rawHadBrackets: raw.includes('[') || raw.includes(']'),
+    rawHadAngleBrackets: raw.includes('<') || raw.includes('>'),
+    rawHadLiteralNewlineEscape: /\\[nrt]/.test(raw),
     rawHadInvisibleUnicode: INVISIBLE_UNICODE_TEST_RE.test(raw) || raw.includes('\u00A0'),
     rawHadWhitespace: /\s/.test(raw),
     parsedEntryCount: allowed.length,
+    invalidEntryCount,
     tokenEmailPresent: tokenEmail.length > 0,
     tokenEmailVerified: Boolean(user?.emailVerified),
     tokenEmailDomainMatches: Boolean(tokenDomain && allowedDomains.has(tokenDomain)),
-    tokenEmailHasGooglemail: tokenDomain === 'googlemail.com',
-    isAdminClaim: user?.isAdminClaim === true,
-    exactMatch: Boolean(tokenEmail && allowed.includes(tokenEmail)),
+    tokenEmailHasGooglemail: tokenEmail.endsWith('@googlemail.com'),
+    gmailDotVariantMatch,
+    isAdminClaim,
+    exactMatch,
+    adminEnvConfigured: allowed.length > 0 || isAdminClaim,
+    hasFirebaseProjectIdEnv: Boolean((process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '').trim()),
+    nodeEnv: process.env.NODE_ENV || 'development',
   };
 }
 
@@ -288,6 +386,11 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
 
   const allowed = parseAdminEmails();
   if (allowed.length === 0) {
+    console.warn('[RequireAdmin] Access denied (admin not configured):', {
+      code: 'ADMIN_NOT_CONFIGURED',
+      path: req.path,
+      ...describeAdminAccessMismatch(user),
+    });
     res.status(403).json({
       error: 'Administrator access is not configured. Set ADMIN_EMAILS in server environment variables.',
       code: 'ADMIN_NOT_CONFIGURED',
@@ -296,6 +399,11 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
   }
 
   if (!isAdminUser(user)) {
+    console.warn('[RequireAdmin] Access denied (non-admin):', {
+      code: 'FORBIDDEN_ADMIN_ONLY',
+      path: req.path,
+      ...describeAdminAccessMismatch(user),
+    });
     res.status(403).json({
       error: 'Administrator access is required for this action.',
       code: 'FORBIDDEN_ADMIN_ONLY',

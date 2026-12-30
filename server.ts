@@ -550,11 +550,14 @@ app.post(
 
 // --- Admin-only WhatsApp Worker & Network Diagnostics ---
 app.get('/api/admin/access', verifyFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   const isAdmin = isAdminUser(req.authUser);
   const configured = parseAdminEmails().length > 0 || req.authUser?.isAdminClaim === true;
-  if (configured && !isAdmin) {
+  if (!isAdmin) {
     console.warn(
-      '[AdminAccess] Access denied despite configured ADMIN_EMAILS:',
+      configured
+        ? '[AdminAccess] Access denied despite configured ADMIN_EMAILS:'
+        : '[AdminAccess] Access denied (ADMIN_EMAILS not configured or invalid):',
       describeAdminAccessMismatch(req.authUser)
     );
   }
