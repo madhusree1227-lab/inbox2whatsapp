@@ -573,6 +573,14 @@ export async function updateOwnCompanyMemberPreferences(
   }
 }
 
+const VALID_GMAIL_SYNC_STATES = new Set<EmployeeGmailSyncState>([
+  'connected',
+  'syncing',
+  'failed',
+  'disconnected',
+  'expired',
+]);
+
 export async function updateOwnEmployeeGmailStatusMeta(
   companyId: string,
   userId: string,
@@ -584,13 +592,20 @@ export async function updateOwnEmployeeGmailStatusMeta(
     gmailLastError?: string;
   }
 ): Promise<void> {
+  if (!String(companyId || '').trim() || !String(userId || '').trim()) return;
   const safeCo = sanitizeFirestoreId(companyId);
   const safeUid = sanitizeFirestoreId(userId);
+  const gmailConnected = Boolean(meta.gmailConnected);
+  const normalizedSyncStatus: EmployeeGmailSyncState = VALID_GMAIL_SYNC_STATES.has(meta.gmailSyncStatus)
+    ? meta.gmailSyncStatus
+    : gmailConnected
+      ? 'connected'
+      : 'disconnected';
   try {
     await updateDoc(doc(db, 'companies', safeCo, 'members', safeUid), {
-      gmailConnected: Boolean(meta.gmailConnected),
+      gmailConnected,
       gmailAddress: truncateText(String(meta.gmailAddress || '').trim().toLowerCase(), 254),
-      gmailSyncStatus: meta.gmailSyncStatus,
+      gmailSyncStatus: normalizedSyncStatus,
       gmailLastSyncTime: truncateText(String(meta.gmailLastSyncTime || ''), 64),
       gmailLastError: truncateText(String(meta.gmailLastError || ''), 300),
       updatedAt: serverTimestamp(),

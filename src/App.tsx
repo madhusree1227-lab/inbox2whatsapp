@@ -711,7 +711,21 @@ export default function App() {
       }
     ) => {
       const companyId = companyWorkspace.activeCompanyId;
-      if (!companyId || !companyWorkspace.currentMember) return;
+      const member = companyWorkspace.currentMember;
+      if (!companyId || !member) return;
+      if (member.userId !== targetUser.uid || member.status !== 'active') return;
+      const nextAddress = String(meta.gmailAddress || '').trim().toLowerCase();
+      const nextSyncTime = String(meta.gmailLastSyncTime || '');
+      const nextError = String(meta.gmailLastError || '');
+      if (
+        Boolean(member.gmailConnected) === Boolean(meta.gmailConnected) &&
+        String(member.gmailAddress || '').trim().toLowerCase() === nextAddress &&
+        member.gmailSyncStatus === meta.gmailSyncStatus &&
+        String(member.gmailLastSyncTime || '') === nextSyncTime &&
+        String(member.gmailLastError || '') === nextError
+      ) {
+        return;
+      }
       void updateOwnEmployeeGmailStatusMeta(companyId, targetUser.uid, meta).catch(() => {});
     },
     [companyWorkspace.activeCompanyId, companyWorkspace.currentMember]

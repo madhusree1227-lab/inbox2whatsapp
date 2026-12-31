@@ -230,7 +230,9 @@ export function useCompanyWorkspace({
     [members, uid]
   );
 
-  const isCompanyAdmin = (currentMember?.role || membershipRole) === 'company_admin';
+  const isCompanyAdmin = currentMember
+    ? currentMember.status === 'active' && currentMember.role === 'company_admin'
+    : membershipRole === 'company_admin';
 
   // Single set of bounded real-time Firestore listeners shared across Dashboard, Mail Alerts, Team, and Settings.
   useEffect(() => {
@@ -912,6 +914,12 @@ export function useCompanyWorkspace({
       prefs: Pick<CompanyMember, 'displayName' | 'whatsappPhone' | 'notifyInApp' | 'notifyWhatsApp' | 'notifyEmail'>
     ) => {
       if (!company || !uid) return;
+      const trimmedDisplayName = prefs.displayName.trim();
+      if (!trimmedDisplayName) {
+        const msg = 'Display name cannot be empty.';
+        showToast('error', msg);
+        throw new Error(msg);
+      }
       const phoneCheck = validateRecipientPhone(prefs.whatsappPhone);
       if (!phoneCheck.valid) {
         showToast('error', phoneCheck.error || 'Enter a valid WhatsApp phone number with country code.');
@@ -919,6 +927,7 @@ export function useCompanyWorkspace({
       }
       await updateOwnCompanyMemberPreferences(company.companyId, uid, {
         ...prefs,
+        displayName: trimmedDisplayName,
         whatsappPhone: phoneCheck.normalized,
       });
       showToast('success', 'Your alert notification preferences were saved.');
