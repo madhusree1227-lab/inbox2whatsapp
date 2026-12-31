@@ -28,6 +28,7 @@ import type {
   CompanyMailAlert,
   CompanyMember,
   CompanyMemberStatus,
+  EmployeeGmailSyncState,
   CompanyNotificationLog,
   CompanyRole,
   CompanyRoutingRule,
@@ -572,6 +573,33 @@ export async function updateOwnCompanyMemberPreferences(
   }
 }
 
+export async function updateOwnEmployeeGmailStatusMeta(
+  companyId: string,
+  userId: string,
+  meta: {
+    gmailConnected: boolean;
+    gmailAddress: string;
+    gmailSyncStatus: EmployeeGmailSyncState;
+    gmailLastSyncTime?: string;
+    gmailLastError?: string;
+  }
+): Promise<void> {
+  const safeCo = sanitizeFirestoreId(companyId);
+  const safeUid = sanitizeFirestoreId(userId);
+  try {
+    await updateDoc(doc(db, 'companies', safeCo, 'members', safeUid), {
+      gmailConnected: Boolean(meta.gmailConnected),
+      gmailAddress: truncateText(String(meta.gmailAddress || '').trim().toLowerCase(), 254),
+      gmailSyncStatus: meta.gmailSyncStatus,
+      gmailLastSyncTime: truncateText(String(meta.gmailLastSyncTime || ''), 64),
+      gmailLastError: truncateText(String(meta.gmailLastError || ''), 300),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `companies/${safeCo}/members/${safeUid}`);
+  }
+}
+
 export async function saveCompanyMailAlertIfNew(
   companyId: string,
   alert: Omit<CompanyMailAlert, 'alertId' | 'companyId' | 'acknowledgedCount' | 'pendingCount' | 'readByUserIds' | 'acknowledgedUserIds'>
@@ -873,6 +901,13 @@ export function subscribeCompanyMembers(
             notifyInApp: d.notifyInApp !== false,
             notifyWhatsApp: d.notifyWhatsApp !== false,
             notifyEmail: Boolean(d.notifyEmail),
+            gmailConnected: typeof d.gmailConnected === 'boolean' ? d.gmailConnected : undefined,
+            gmailAddress: typeof d.gmailAddress === 'string' ? d.gmailAddress : undefined,
+            gmailSyncStatus: typeof d.gmailSyncStatus === 'string'
+              ? (d.gmailSyncStatus as EmployeeGmailSyncState)
+              : undefined,
+            gmailLastSyncTime: typeof d.gmailLastSyncTime === 'string' ? d.gmailLastSyncTime : undefined,
+            gmailLastError: typeof d.gmailLastError === 'string' ? d.gmailLastError : undefined,
             joinedAt: tsToIso(d.joinedAt),
             updatedAt: tsToIso(d.updatedAt),
           };

@@ -572,6 +572,11 @@ service cloud.firestore {
         && data.notifyInApp is bool
         && data.notifyWhatsApp is bool
         && data.notifyEmail is bool
+        && (!('gmailConnected' in data) || data.gmailConnected is bool)
+        && (!('gmailAddress' in data) || isBoundedString(data.gmailAddress, 254))
+        && (!('gmailSyncStatus' in data) || data.gmailSyncStatus in ['connected', 'syncing', 'failed', 'disconnected', 'expired'])
+        && (!('gmailLastSyncTime' in data) || isBoundedString(data.gmailLastSyncTime, 64))
+        && (!('gmailLastError' in data) || isBoundedString(data.gmailLastError, 300))
         && (!('acceptedInviteId' in data) || isBoundedString(data.acceptedInviteId, 128))
         && data.joinedAt is timestamp
         && data.updatedAt is timestamp;
@@ -874,12 +879,14 @@ service cloud.firestore {
                 'notifyInApp', 'notifyWhatsApp', 'notifyEmail', 'updatedAt'
               ])
             ) ||
-            // Tier 2: Active member updates only their own notification preferences
+            // Tier 2: Active member updates only their own notification preferences and non-content Gmail monitoring status
             (
               request.auth.uid == memberId
               && existing().status == 'active'
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'displayName', 'whatsappPhone', 'notifyInApp', 'notifyWhatsApp', 'notifyEmail', 'updatedAt'
+                'displayName', 'whatsappPhone', 'notifyInApp', 'notifyWhatsApp', 'notifyEmail',
+                'gmailConnected', 'gmailAddress', 'gmailSyncStatus', 'gmailLastSyncTime', 'gmailLastError',
+                'updatedAt'
               ])
             )
           );

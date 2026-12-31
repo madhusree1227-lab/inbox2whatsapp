@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { createMetaWhatsAppRouter, type RawBodyRequest } from './metaWhatsAppRoutes';
+import {
+  createMetaWhatsAppRouter,
+  isLegacyWhatsAppFallbackEnabled,
+  isMetaWhatsAppEnabled,
+  type RawBodyRequest,
+} from './metaWhatsAppRoutes';
 import { TempDevStateStore } from './tempDevStateStore';
 import { WhatsAppOtpVault } from './whatsappOtpVault';
 import type { AuthenticatedRequest } from './auth';
@@ -417,4 +422,16 @@ test('Real OTP verification enables single alert send and blocks duplicates/conf
     body: JSON.stringify({ code: '000000' }),
   });
   assert.equal(lockedRes.status, 429);
+});
+
+test('Meta Cloud API is disabled by default and defaults provider to whatsapp_web_js', () => {
+  assert.equal(isMetaWhatsAppEnabled({}), false);
+  assert.equal(isMetaWhatsAppEnabled({ META_WHATSAPP_ENABLED: 'false' }), false);
+  assert.equal(isMetaWhatsAppEnabled({ META_WHATSAPP_ACCESS_TOKEN: 'EAAG_123' }), false);
+  assert.equal(isMetaWhatsAppEnabled({ META_WHATSAPP_ENABLED: 'true' }), true);
+
+  assert.equal(isLegacyWhatsAppFallbackEnabled({}), true);
+  assert.equal(isLegacyWhatsAppFallbackEnabled({ WHATSAPP_PROVIDER: 'whatsapp_web_js' }), true);
+  assert.equal(isLegacyWhatsAppFallbackEnabled({ WHATSAPP_PROVIDER: 'legacy_wwebjs' }), true);
+  assert.equal(isLegacyWhatsAppFallbackEnabled({ WHATSAPP_PROVIDER: 'meta_cloud' }), false);
 });

@@ -8,6 +8,7 @@ import {
   formatWorkerNetworkError,
   getWhatsAppAdminDiagnostics,
   getWhatsAppConfig,
+  getWhatsAppQr,
   getWhatsAppStatus,
   getWorkerRequestTimeoutMs,
   normalizeWorkerUrl,
@@ -543,6 +544,116 @@ test('requestWhatsAppPairingCode forwards phoneNumber, strips QR output, and red
     assert.equal((failed.error || '').includes(secret), false);
     assert.match(failed.error || '', /HTTP 504/);
   } finally {
+    if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
+    else process.env.WHATSAPP_SERVICE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;
+    else process.env.WHATSAPP_SERVICE_SECRET = prevSecret;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('QR-based WhatsApp Web flow works completely without any META_WHATSAPP_* environment variables', async () => {
+  const savedMetaEntries = Object.entries(process.env).filter(
+    ([key]) =>
+      key.startsWith('META_WHATSAPP_') ||
+      key === 'WHATSAPP_PROVIDER' ||
+      key === 'WHATSAPP_LEGACY_FALLBACK_ENABLED'
+  );
+  const prevUrl = process.env.WHATSAPP_SERVICE_URL;
+  const prevSecret = process.env.WHATSAPP_SERVICE_SECRET;
+
+  for (const [key] of savedMetaEntries) {
+    delete process.env[key];
+  }
+
+  let statusMode: 'qr_ready' | 'connected' = 'qr_ready';
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'POST' && req.url === '/internal/whatsapp/connect') {
+      statusMode = 'qr_ready';
+      res.writeHead(200);
+      res.end(JSON.stringify({ status: 'qr_ready', authMode: 'qr', message: 'Scan QR code.' }));
+      return;
+    }
+    if (req.method === 'GET' && req.url?.startsWith('/internal/whatsapp/status')) {
+      res.writeHead(200);
+      if (statusMode === 'qr_ready') {
+        res.end(
+          JSON.stringify({
+            status: 'qr_ready',
+            authMode: 'qr',
+            qrCodeDataUrl: 'data:image/png;base64,QR_IMAGE_DATA',
+            qrExpiresAt: '2026-12-30T23:00:00.000Z',
+            message: 'Scan QR code in WhatsApp.',
+          })
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            status: 'connected',
+            authMode: 'qr',
+            hasPersistedSession: true,
+            accountPhone: '15551234567',
+            message: 'WhatsApp Web connected.',
+          })
+        );
+      }
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/internal/whatsapp/send') {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          confirmed: true,
+          status: 'sent',
+          messageId: 'true_15551234567@c.us_NO_META',
+          recipient: '15551234567',
+          sentAt: '2026-12-30T22:55:00.000Z',
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+
+  try {
+    process.env.WHATSAPP_SERVICE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.WHATSAPP_SERVICE_SECRET = 'q'.repeat(40);
+
+    const cfg = getWhatsAppConfig();
+    assert.equal(cfg.configured, true);
+    assert.equal(cfg.mode, 'external_service');
+    assert.equal(cfg.configError, null);
+
+    const connect = await connectWhatsApp('emp_qr_user_1');
+    assert.equal(connect.status, 'qr_ready');
+    assert.equal(connect.error, null);
+
+    const qr = await getWhatsAppQr('emp_qr_user_1');
+    assert.equal(qr.available, true);
+    assert.equal(qr.status, 'qr_ready');
+    assert.equal(qr.qrCodeDataUrl, 'data:image/png;base64,QR_IMAGE_DATA');
+
+    statusMode = 'connected';
+    const status = await getWhatsAppStatus('emp_qr_user_1');
+    assert.equal(status.status, 'connected');
+    assert.equal(status.hasPersistedSession, true);
+
+    const send = await sendWhatsAppMessage('emp_qr_user_1', {
+      recipientPhone: '+15551234567',
+      message: 'Test QR alert without Meta env vars',
+    });
+    assert.equal(send.confirmed, true);
+    assert.equal(send.status, 'sent');
+    assert.equal(send.messageId, 'true_15551234567@c.us_NO_META');
+  } finally {
+    for (const [key, value] of savedMetaEntries) {
+      if (value !== undefined) process.env[key] = value;
+    }
     if (prevUrl === undefined) delete process.env.WHATSAPP_SERVICE_URL;
     else process.env.WHATSAPP_SERVICE_URL = prevUrl;
     if (prevSecret === undefined) delete process.env.WHATSAPP_SERVICE_SECRET;

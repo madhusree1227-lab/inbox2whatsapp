@@ -35,6 +35,7 @@ import type {
 
 import type {
   BackendCompanyGmailStatus,
+  BackendEmployeeGmailStatus,
   CompanyDashboardKPIs,
   CompanyEmailFilterState,
   CompanyMailAlert,
@@ -42,6 +43,21 @@ import type {
   EmployeeRecipientDashboardStats,
 } from '../types/company';
 import { validateRecipientPhone } from '../utils/phone';
+import type { AdminEmployeeGmailStats } from '../utils/employeeGmailMonitoring';
+import { EmployeeGmailPanel } from './EmployeeGmailPanel';
+import { AdminEmployeeGmailPanel } from './AdminEmployeeGmailPanel';
+
+export interface DashboardEmployeeGmailContext {
+  backendStatus: BackendEmployeeGmailStatus | null;
+  connecting: boolean;
+  disconnecting: boolean;
+  personalWhatsAppPhone: string;
+  personalWhatsAppSource: 'team_recipient' | 'company_member' | 'personal_settings' | 'none';
+  onDisconnectGmail: () => void;
+  adminStats?: AdminEmployeeGmailStats | null;
+  loadingAdminStatuses?: boolean;
+  onRefreshAdminStatuses?: () => void;
+}
 
 export interface DashboardCompanyContext {
   company: CompanyWorkspace;
@@ -77,6 +93,7 @@ interface DashboardViewProps {
   onNavigate: (view: AppView) => void;
   onSelectEmail: (email: EmailRecord) => void;
   companyContext?: DashboardCompanyContext | null;
+  employeeGmailContext?: DashboardEmployeeGmailContext | null;
   pendingInviteCount?: number;
 }
 
@@ -126,6 +143,7 @@ export function DashboardView({
   onNavigate,
   onSelectEmail,
   companyContext = null,
+  employeeGmailContext = null,
   pendingInviteCount = 0,
 }: DashboardViewProps) {
   const companyActive = Boolean(companyContext?.company);
@@ -1048,6 +1066,34 @@ export function DashboardView({
           )}
         </div>
       </div>
+      {/* Individual Employee Personal Gmail Monitoring (visible to every employee) */}
+      {employeeGmailContext && (
+        <EmployeeGmailPanel
+          backendStatus={employeeGmailContext.backendStatus}
+          gmailMeta={gmailMeta}
+          gmailTokenActive={gmailTokenActive}
+          syncing={syncing}
+          connecting={employeeGmailContext.connecting}
+          disconnecting={employeeGmailContext.disconnecting}
+          personalWhatsAppPhone={employeeGmailContext.personalWhatsAppPhone}
+          personalWhatsAppSource={employeeGmailContext.personalWhatsAppSource}
+          notifications={notifications}
+          emails={emails}
+          onConnectGmail={onConnectGmail}
+          onSyncNow={onSyncNow}
+          onDisconnectGmail={employeeGmailContext.onDisconnectGmail}
+          onSelectEmail={onSelectEmail}
+        />
+      )}
+
+      {/* Admin Status-Only Employee Gmail Monitoring Overview (no private email contents) */}
+      {employeeGmailContext?.adminStats && (
+        <AdminEmployeeGmailPanel
+          stats={employeeGmailContext.adminStats}
+          loadingStatuses={Boolean(employeeGmailContext.loadingAdminStatuses)}
+          onRefreshStatuses={employeeGmailContext.onRefreshAdminStatuses || (() => {})}
+        />
+      )}
     </div>
   );
 }

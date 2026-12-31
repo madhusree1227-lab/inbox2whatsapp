@@ -17,6 +17,13 @@ export type CompanyGmailConnectionStatus =
   | 'expired'
   | 'error';
 
+export type EmployeeGmailSyncState =
+  | 'connected'
+  | 'syncing'
+  | 'failed'
+  | 'disconnected'
+  | 'expired';
+
 export type CompanyNotificationChannel = 'in_app' | 'whatsapp' | 'email';
 
 export type CompanyDeliveryStatus = 'queued' | 'sent' | 'failed' | 'skipped' | 'unconfigured';
@@ -58,6 +65,11 @@ export interface CompanyMember {
   notifyInApp: boolean;
   notifyWhatsApp: boolean;
   notifyEmail: boolean;
+  gmailConnected?: boolean;
+  gmailAddress?: string;
+  gmailSyncStatus?: EmployeeGmailSyncState;
+  gmailLastSyncTime?: string;
+  gmailLastError?: string;
   joinedAt?: string;
   updatedAt?: string;
 }
@@ -244,6 +256,32 @@ export interface BackendCompanyGmailStatus {
   connectedByEmail: string;
   lastError?: string;
   emailNotificationsConfigured: boolean;
+}
+
+export interface BackendEmployeeGmailStatus {
+  userId: string;
+  connected: boolean;
+  tokenActive: boolean;
+  hasRefreshToken: boolean;
+  persistentVault: boolean;
+  oauthRedirectConfigured: boolean;
+  syncState: EmployeeGmailSyncState;
+  gmailAddress: string;
+  connectedAt: string | null;
+  expiresAt: string | null;
+  lastSyncTime: string;
+  historyId: string;
+  lastError: string;
+}
+
+export interface AdminEmployeeGmailStatusSummary {
+  userId: string;
+  connected: boolean;
+  hasRefreshToken: boolean;
+  syncState: EmployeeGmailSyncState;
+  gmailAddress: string;
+  lastSyncTime: string;
+  lastError: string;
 }
 
 export interface EmployeeWhatsAppRecipient {

@@ -229,6 +229,11 @@
         "notifyInApp": { "type": "boolean" },
         "notifyWhatsApp": { "type": "boolean" },
         "notifyEmail": { "type": "boolean" },
+        "gmailConnected": { "type": "boolean" },
+        "gmailAddress": { "type": "string", "maxLength": 254 },
+        "gmailSyncStatus": { "type": "string", "enum": ["connected", "syncing", "failed", "disconnected", "expired"] },
+        "gmailLastSyncTime": { "type": "string", "maxLength": 64 },
+        "gmailLastError": { "type": "string", "maxLength": 300 },
         "acceptedInviteId": { "type": "string", "maxLength": 128 },
         "joinedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

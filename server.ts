@@ -52,11 +52,29 @@ import {
 } from './server/companyEmailNotifier';
 import {
   createMetaWhatsAppRouter,
-  isLegacyWhatsAppFallbackEnabled,
+  isMetaWhatsAppEnabled,
   type RawBodyRequest,
 } from './server/metaWhatsAppRoutes';
-import { getMetaWhatsAppConfigSummary } from './server/metaWhatsAppClient';
 import { PERSISTENCE_MODE } from './server/tempDevStateStore';
+import { createApiCorsMiddleware } from './server/cors';
+import { createPreviewBackendRelay, resolvePreviewRelayTarget } from './server/previewRelay';
+import {
+  buildEmployeeGoogleOAuthUrl,
+  buildSafeEmployeeGmailReturnUrl,
+  consumeEmployeeOAuthState,
+  createEmployeeOAuthState,
+  deleteEmployeeGmailToken,
+  exchangeEmployeeGoogleOAuthCode,
+  getEmployeeGmailStatus,
+  isEmployeeOAuthRedirectConfigured,
+  listEmployeeGmailStatusesByUids,
+  markEmployeeGmailSynced,
+  refreshEmployeeGmailAccessToken,
+  resolveEmployeeGmailRedirectUri,
+  retrieveEmployeeGmailToken,
+  setEmployeeGmailLastError,
+  storeEmployeeGmailToken,
+} from './server/employeeGmailVault';
 
 const app = express();
 const PORT = Number(process.env.PORT || process.env.APP_PORT || 3000);
@@ -69,10 +87,12 @@ app.use(
   express.json({
     limit: '512kb',
     verify: (req: Request, _res: Response, buf: Buffer) => {
-      // Preserve exact raw bytes exclusively for Meta webhook HMAC-SHA256 verification
-      const url = req.originalUrl || req.url || '';
-      if (url.startsWith('/api/webhooks/meta-whatsapp')) {
-        (req as RawBodyRequest).rawBody = Buffer.from(buf);
+      // Preserve exact raw bytes only when optional Meta Cloud API webhooks are explicitly enabled.
+      if (isMetaWhatsAppEnabled()) {
+        const url = req.originalUrl || req.url || '';
+        if (url.startsWith('/api/webhooks/meta-whatsapp')) {
+          (req as RawBodyRequest).rawBody = Buffer.from(buf);
+        }
       }
     },
   })
@@ -134,7 +154,17 @@ const pushUserLimiter = rateLimit({
   message: { error: 'Too many push notification requests. Please wait a moment.' },
 });
 
+// Strict origin allowlist CORS for /api routes (handles OPTIONS preflight before rate limit/404; never wildcard *)
+app.use('/api', createApiCorsMiddleware());
+
 app.use('/api', apiLimiter);
+
+// In non-production AI Studio preview, relay authenticated admin & WhatsApp routes to the deployed Railway backend.
+const previewRelayTarget = resolvePreviewRelayTarget();
+if (previewRelayTarget) {
+  console.log(`[PreviewRelay] Forwarding admin & WhatsApp API requests to ${previewRelayTarget}`);
+  app.use(createPreviewBackendRelay({ targetOrigin: previewRelayTarget }));
+}
 
 // Track UIDs whose legacy Google sub WhatsApp sessions have already been checked in this server lifecycle
 const checkedLegacyMigrations = new Set<string>();
@@ -154,7 +184,7 @@ async function maybeMigrateLegacyWhatsApp(req: AuthenticatedRequest): Promise<vo
 // --- Public Health Endpoints ---
 app.get('/api/health', (_req: Request, res: Response) => {
   const wa = getWhatsAppConfig();
-  const metaEnabled = String(process.env.META_WHATSAPP_ENABLED || '').trim().toLowerCase() === 'true';
+  const metaEnabled = isMetaWhatsAppEnabled();
   res.json({
     ok: true,
     aiConfigured: isGeminiConfigured(),
@@ -168,7 +198,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // Meta Cloud API routes stay disabled by default; active delivery uses the existing QR-connected whatsapp-web.js worker.
-if (String(process.env.META_WHATSAPP_ENABLED || '').trim().toLowerCase() === 'true') {
+if (isMetaWhatsAppEnabled()) {
   app.use(
     '/api',
     createMetaWhatsAppRouter({
@@ -1173,6 +1203,346 @@ app.post(
     }
     const result = await sendCompanyEmailAlert(parsed.data);
     res.status(result.status === 'unconfigured' ? 200 : result.status === 'sent' ? 200 : 502).json(result);
+  }
+);
+
+// --- Individual Employee Gmail OAuth & Isolated Monitoring APIs (keyed strictly by req.authUser.uid) ---
+const employeeGmailUserLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 45,
+  keyGenerator: perUserKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many personal Gmail requests. Please wait a moment and try again.' },
+});
+
+const syncingEmployeeUids = new Set<string>();
+
+const employeeGmailConnectSchema = z.object({
+  accessToken: z.string().min(20).max(4096),
+  refreshToken: z.string().min(16).max(4096).optional(),
+  expiresInSeconds: z.number().int().min(60).max(7200).optional(),
+});
+
+const employeeGmailOAuthUrlSchema = z.object({
+  returnOrigin: z.string().url().max(256).optional(),
+});
+
+const employeeGmailSyncSchema = z.object({
+  historyId: z.string().max(128).optional(),
+  maxResults: z.number().int().min(1).max(50).default(20),
+  knownMessageIds: z.array(z.string().max(128)).max(500).default([]),
+  forceFullSync: z.boolean().optional(),
+  classifyEmails: z.boolean().default(true),
+  summaryLength: z.enum(['short', 'medium', 'detailed']).default('short'),
+  spamDetectionEnabled: z.boolean().default(true),
+  correctionHints: z.array(z.string().max(250)).max(30).optional(),
+});
+
+const adminEmployeeStatusQuerySchema = z.object({
+  userIds: z.array(z.string().min(4).max(128)).max(100),
+});
+
+function inferRequestOrigin(req: Request): string {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+    .split(',')[0]
+    .trim();
+  if (!host) return '';
+  return `${proto === 'http' ? 'http' : 'https'}://${host}`;
+}
+
+app.get(
+  '/api/employee/gmail/status',
+  verifyFirebaseAuth,
+  employeeGmailUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const uid = req.authUser!.uid;
+    const status = getEmployeeGmailStatus(uid, Date.now(), {
+      isSyncing: syncingEmployeeUids.has(uid),
+    });
+    res.json(status);
+  }
+);
+
+app.post(
+  '/api/employee/gmail/oauth-url',
+  verifyFirebaseAuth,
+  employeeGmailUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = employeeGmailOAuthUrlSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid return origin for Gmail OAuth.' });
+      return;
+    }
+    if (!isEmployeeOAuthRedirectConfigured()) {
+      res.status(503).json({
+        configured: false,
+        error: 'Server-side Google OAuth client credentials are not configured yet.',
+      });
+      return;
+    }
+    const reqOrigin = inferRequestOrigin(req);
+    const redirectUri = resolveEmployeeGmailRedirectUri(reqOrigin);
+    if (!redirectUri) {
+      res.status(503).json({
+        configured: false,
+        error: 'Unable to determine OAuth callback redirect URI.',
+      });
+      return;
+    }
+    const state = createEmployeeOAuthState(req.authUser!.uid, {
+      returnOrigin: parsed.data.returnOrigin || reqOrigin,
+    });
+    const authUrl = buildEmployeeGoogleOAuthUrl({
+      state,
+      redirectUri,
+      loginHint: req.authUser!.email || undefined,
+    });
+    res.json({
+      configured: true,
+      authUrl,
+      redirectUri,
+    });
+  }
+);
+
+app.get('/api/employee/gmail/oauth/callback', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawState = typeof req.query.state === 'string' ? req.query.state : '';
+  const state = consumeEmployeeOAuthState(rawState);
+  if (!state) {
+    res.redirect(302, buildSafeEmployeeGmailReturnUrl(undefined, 'error', 'invalid_state'));
+    return;
+  }
+
+  const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+  if (oauthError) {
+    setEmployeeGmailLastError(state.uid, 'Google Gmail authorization was cancelled or denied.');
+    res.redirect(302, buildSafeEmployeeGmailReturnUrl(state.returnOrigin, 'error', oauthError));
+    return;
+  }
+
+  const authCode = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+  if (!authCode || authCode.length < 8) {
+    res.redirect(302, buildSafeEmployeeGmailReturnUrl(state.returnOrigin, 'error', 'missing_code'));
+    return;
+  }
+
+  try {
+    const redirectUri = resolveEmployeeGmailRedirectUri(inferRequestOrigin(req));
+    const exchanged = await exchangeEmployeeGoogleOAuthCode(authCode, redirectUri);
+    const profile = await fetchGmailProfile(exchanged.accessToken);
+    storeEmployeeGmailToken(state.uid, {
+      accessToken: exchanged.accessToken,
+      refreshToken: exchanged.refreshToken,
+      gmailAddress: profile.emailAddress,
+      historyId: profile.historyId || '',
+      ttlMs: exchanged.ttlMs,
+    });
+    res.redirect(302, buildSafeEmployeeGmailReturnUrl(state.returnOrigin, 'connected'));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.slice(0, 220) : 'OAuth exchange failed.';
+    setEmployeeGmailLastError(state.uid, msg);
+    res.redirect(302, buildSafeEmployeeGmailReturnUrl(state.returnOrigin, 'error', 'exchange_failed'));
+  }
+});
+
+app.post(
+  '/api/employee/gmail/connect',
+  verifyFirebaseAuth,
+  employeeGmailUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = employeeGmailConnectSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A valid Google Gmail OAuth access token is required.' });
+      return;
+    }
+
+    const uid = req.authUser!.uid;
+    try {
+      const profile = await fetchGmailProfile(parsed.data.accessToken);
+      const saved = storeEmployeeGmailToken(uid, {
+        accessToken: parsed.data.accessToken,
+        refreshToken: parsed.data.refreshToken,
+        gmailAddress: profile.emailAddress,
+        historyId: profile.historyId || '',
+        ttlMs: parsed.data.expiresInSeconds ? parsed.data.expiresInSeconds * 1000 : undefined,
+      });
+      res.json({
+        connected: true,
+        userId: saved.userId,
+        gmailAddress: saved.gmailAddress,
+        historyId: profile.historyId || '',
+        connectedAt: saved.connectedAt,
+        expiresAt: saved.expiresAt,
+        hasRefreshToken: saved.hasRefreshToken,
+        persistentVault: saved.persistentVault,
+      });
+    } catch (err) {
+      if (err instanceof GmailAuthError) {
+        res.status(401).json({ error: err.message, code: 'GMAIL_TOKEN_EXPIRED' });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message.slice(0, 220) : 'Failed to verify personal Gmail account.',
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/employee/gmail/sync',
+  verifyFirebaseAuth,
+  employeeGmailUserLimiter,
+  aiUserLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = employeeGmailSyncSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid personal Gmail sync options.' });
+      return;
+    }
+
+    const uid = req.authUser!.uid;
+    const storedToken = retrieveEmployeeGmailToken(uid);
+    if (!storedToken) {
+      res.status(401).json({
+        error: 'Your personal Gmail account is not connected or authorization expired. Please reconnect.',
+        code: 'GMAIL_TOKEN_MISSING',
+      });
+      return;
+    }
+
+    if (syncingEmployeeUids.has(uid)) {
+      res.status(409).json({ error: 'Your Gmail sync is already in progress. Please wait a moment.' });
+      return;
+    }
+
+    syncingEmployeeUids.add(uid);
+    try {
+      const freshToken = (await refreshEmployeeGmailAccessToken(uid)) || storedToken;
+      const effectiveHistoryId = parsed.data.historyId || freshToken.historyId || undefined;
+
+      let batch: Awaited<ReturnType<typeof fetchGmailMessagesBatch>>;
+      try {
+        batch = await fetchGmailMessagesBatch(freshToken.accessToken, {
+          historyId: effectiveHistoryId,
+          maxResults: parsed.data.maxResults,
+          knownMessageIds: parsed.data.knownMessageIds,
+          forceFullSync: parsed.data.forceFullSync,
+        });
+      } catch (firstErr) {
+        if (firstErr instanceof GmailAuthError && storedToken.refreshToken) {
+          const rotated = await refreshEmployeeGmailAccessToken(uid, { forceRefresh: true });
+          if (!rotated) throw firstErr;
+          batch = await fetchGmailMessagesBatch(rotated.accessToken, {
+            historyId: effectiveHistoryId,
+            maxResults: parsed.data.maxResults,
+            knownMessageIds: parsed.data.knownMessageIds,
+            forceFullSync: parsed.data.forceFullSync,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const classifiedMessages = [];
+      for (const msg of batch.messages) {
+        let classification: Awaited<ReturnType<typeof classifyEmailWithGemini>> | null = null;
+        if (parsed.data.classifyEmails && isGeminiConfigured()) {
+          try {
+            classification = await classifyEmailWithGemini({
+              sender: msg.sender,
+              senderEmail: msg.senderEmail,
+              subject: msg.subject,
+              bodyText: msg.bodyText || msg.bodyPreview,
+              receivedAt: msg.receivedAt,
+              attachmentsMeta: msg.attachments,
+              metadataSpamSignals: msg.spamSignals,
+              metadataSpamScore: msg.spamHeuristicScore ?? 0,
+              summaryLength: parsed.data.summaryLength,
+              spamDetectionEnabled: parsed.data.spamDetectionEnabled,
+              correctionHints: parsed.data.correctionHints,
+            });
+          } catch {
+            classification = null;
+          }
+        }
+        classifiedMessages.push({
+          ...msg,
+          aiClassification: classification,
+        });
+      }
+
+      const syncedAt = new Date().toISOString();
+      markEmployeeGmailSynced(uid, {
+        historyId: batch.historyId,
+        syncedAt,
+        gmailAddress: batch.profile.emailAddress,
+      });
+
+      res.json({
+        emailAddress: batch.profile.emailAddress,
+        messagesTotal: batch.profile.messagesTotal,
+        historyId: batch.historyId,
+        syncMode: batch.syncMode,
+        candidateCount: batch.candidateCount,
+        fetchedCount: batch.messages.length,
+        skippedCount: batch.skippedCount,
+        failedCount: batch.failedCount,
+        apiErrors: batch.apiErrors,
+        syncedAt,
+        messages: classifiedMessages,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.slice(0, 220) : 'Personal Gmail sync failed.';
+      if (err instanceof GmailAuthError) {
+        setEmployeeGmailLastError(uid, msg);
+        res.status(401).json({ error: msg, code: 'GMAIL_TOKEN_EXPIRED' });
+        return;
+      }
+      setEmployeeGmailLastError(uid, msg);
+      res.status(502).json({ error: msg });
+    } finally {
+      syncingEmployeeUids.delete(uid);
+    }
+  }
+);
+
+app.delete(
+  '/api/employee/gmail/disconnect',
+  verifyFirebaseAuth,
+  employeeGmailUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const uid = req.authUser!.uid;
+    syncingEmployeeUids.delete(uid);
+    const removed = deleteEmployeeGmailToken(uid);
+    res.json({ ok: true, disconnected: removed });
+  }
+);
+
+// Admin-only non-content monitoring metadata (NEVER exposes tokens, messages, or inbox contents)
+app.post(
+  '/api/admin/employees/gmail-status',
+  verifyFirebaseAuth,
+  requireAdmin,
+  employeeGmailUserLimiter,
+  (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = adminEmployeeStatusQuerySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid employee userIds list.' });
+      return;
+    }
+    const statuses = listEmployeeGmailStatusesByUids(parsed.data.userIds, syncingEmployeeUids);
+    res.json({ statuses });
   }
 );
 

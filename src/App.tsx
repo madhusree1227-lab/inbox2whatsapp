@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Inbox,
@@ -89,6 +89,23 @@ import {
   syncGmailInbox,
   syncPushSubscriptionsApi,
 } from './lib/apiClient';
+import {
+  connectEmployeeGmailToken,
+  disconnectEmployeeGmail,
+  fetchAdminEmployeesGmailStatus,
+  fetchEmployeeGmailStatus,
+  requestEmployeeGmailOAuthUrl,
+  syncEmployeeGmailInbox,
+} from './lib/employeeGmailApi';
+import { updateOwnEmployeeGmailStatusMeta } from './lib/companyStore';
+import {
+  computeEmployeeGmailAdminStats,
+  resolveEmployeeWhatsAppTarget,
+} from './utils/employeeGmailMonitoring';
+import type {
+  AdminEmployeeGmailStatusSummary,
+  BackendEmployeeGmailStatus,
+} from './types/company';
 import { normalizeRecipientPhone, validateRecipientPhone } from './utils/phone';
 import {
   disableBrowserPushNotifications,
@@ -198,6 +215,10 @@ export default function App() {
   const [adminDiagnostics, setAdminDiagnostics] = useState<WhatsAppAdminDiagnosticsReport | null>(null);
   const [adminDiagBusy, setAdminDiagBusy] = useState(false);
   const [adminDiagError, setAdminDiagError] = useState<string | null>(null);
+  const [employeeGmailStatus, setEmployeeGmailStatus] = useState<BackendEmployeeGmailStatus | null>(null);
+  const [disconnectingEmployeeGmail, setDisconnectingEmployeeGmail] = useState(false);
+  const [adminEmployeeGmailStatuses, setAdminEmployeeGmailStatuses] = useState<AdminEmployeeGmailStatusSummary[]>([]);
+  const [loadingAdminEmployeeStatuses, setLoadingAdminEmployeeStatuses] = useState(false);
   const [reanalyzingId, setReanalyzingId] = useState<string | null>(null);
   const [sendingAlertId, setSendingAlertId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -470,7 +491,7 @@ export default function App() {
     const promise = (async () => {
       const idToken = await signedInUser.getIdToken();
       await upsertUserProfile(signedInUser);
-      const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa, adminStatus] =
+      const [loadedSettings, loadedGmail, loadedEmails, loadedNotifs, loadedAlerts, loadedSubs, liveWa, adminStatus, empGmailStatus] =
         await Promise.all([
           loadUserSettings(signedInUser.uid),
           loadGmailConnection(signedInUser.uid),
@@ -479,7 +500,16 @@ export default function App() {
           loadInAppAlerts(signedInUser.uid, 150).catch(() => []),
           loadPushSubscriptions(signedInUser.uid).catch(() => []),
           fetchWhatsAppStatus(idToken).catch(() => null),
-          fetchAdminAccess(idToken).catch(() => ({ isAdmin: false, configured: false })),
+          fetchAdminAccess(idToken).catch(async (err) => {
+            if (err instanceof ApiAuthError && err.code === 'FIREBASE_AUTH_EXPIRED') {
+              const refreshedToken = await signedInUser.getIdToken(true).catch(() => null);
+              if (refreshedToken) {
+                return fetchAdminAccess(refreshedToken).catch(() => ({ isAdmin: false, configured: false }));
+              }
+            }
+            return { isAdmin: false, configured: false };
+          }),
+          fetchEmployeeGmailStatus(idToken).catch(() => null),
         ]);
       setSettings(loadedSettings);
       setGmailMeta(loadedGmail);
@@ -489,6 +519,7 @@ export default function App() {
       setPushSubs(loadedSubs);
       if (liveWa) setWhatsAppState(liveWa);
       setAdminAccess(adminStatus);
+      setEmployeeGmailStatus(empGmailStatus);
 
       setPushCaps(detectBrowserPushCapabilities());
       const activeBrowserSub = await getActiveBrowserPushSubscription();
@@ -527,6 +558,8 @@ export default function App() {
     setAdminAccess(null);
     setAdminDiagnostics(null);
     setAdminDiagError(null);
+    setEmployeeGmailStatus(null);
+    setAdminEmployeeGmailStatuses([]);
     setActiveView('dashboard');
   }, []);
 
@@ -666,12 +699,175 @@ export default function App() {
     }
   }, [hydrateUserData, showToast]);
 
+  const mirrorEmployeeGmailStatusToCompany = useCallback(
+    (
+      targetUser: User,
+      meta: {
+        gmailConnected: boolean;
+        gmailAddress: string;
+        gmailSyncStatus: BackendEmployeeGmailStatus['syncState'];
+        gmailLastSyncTime?: string;
+        gmailLastError?: string;
+      }
+    ) => {
+      const companyId = companyWorkspace.activeCompanyId;
+      if (!companyId || !companyWorkspace.currentMember) return;
+      void updateOwnEmployeeGmailStatusMeta(companyId, targetUser.uid, meta).catch(() => {});
+    },
+    [companyWorkspace.activeCompanyId, companyWorkspace.currentMember]
+  );
+
+  // Handle Google OAuth redirect callback query params (?employeeGmail=connected|error)
+  useEffect(() => {
+    if (!user || !user.emailVerified || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const outcome = params.get('employeeGmail');
+    if (!outcome) return;
+
+    const reason = params.get('reason') || '';
+    params.delete('employeeGmail');
+    params.delete('reason');
+    const cleanQuery = params.toString();
+    const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+
+    if (outcome === 'connected') {
+      void (async () => {
+        try {
+          const idToken = await requireIdToken();
+          const st = await fetchEmployeeGmailStatus(idToken);
+          setEmployeeGmailStatus(st);
+          if (st.gmailAddress) {
+            const updatedMeta: GmailConnectionMeta = {
+              userId: user.uid,
+              gmailAddress: st.gmailAddress,
+              connectionStatus: 'connected',
+              lastSyncTime: st.lastSyncTime || gmailMeta?.lastSyncTime || '',
+              historyId: st.historyId || '',
+              lastError: '',
+            };
+            await saveGmailConnection(updatedMeta).catch(() => {});
+            setGmailMeta(updatedMeta);
+          }
+          mirrorEmployeeGmailStatusToCompany(user, {
+            gmailConnected: st.connected,
+            gmailAddress: st.gmailAddress,
+            gmailSyncStatus: st.syncState,
+            gmailLastSyncTime: st.lastSyncTime,
+            gmailLastError: st.lastError,
+          });
+          showToast(
+            'success',
+            `Connected your personal Gmail account${st.gmailAddress ? ` (${st.gmailAddress})` : ''}.`
+          );
+        } catch {
+          showToast('success', 'Connected your personal Gmail account.');
+        }
+      })();
+    } else {
+      showToast(
+        'error',
+        `Gmail connection did not complete${reason ? ` (${reason.replace(/_/g, ' ')})` : ''}. Please try again.`
+      );
+    }
+  }, [gmailMeta?.lastSyncTime, mirrorEmployeeGmailStatusToCompany, requireIdToken, showToast, user]);
+
+  const refreshAdminEmployeeStatuses = useCallback(async () => {
+    if (!user?.emailVerified || !adminAccess?.isAdmin || !companyWorkspace.members.length) return;
+    setLoadingAdminEmployeeStatuses(true);
+    try {
+      const idToken = await requireIdToken();
+      const userIds = companyWorkspace.members.filter((m) => m.status === 'active').map((m) => m.userId);
+      const resp = await fetchAdminEmployeesGmailStatus(idToken, userIds);
+      setAdminEmployeeGmailStatuses(resp.statuses);
+    } catch {
+      // Non-fatal: table continues to show Firestore member status metadata.
+    } finally {
+      setLoadingAdminEmployeeStatuses(false);
+    }
+  }, [adminAccess?.isAdmin, companyWorkspace.members, requireIdToken, user?.emailVerified]);
+
+  useEffect(() => {
+    if (
+      activeView === 'dashboard' &&
+      user?.emailVerified &&
+      adminAccess?.isAdmin &&
+      companyWorkspace.members.length > 0
+    ) {
+      void refreshAdminEmployeeStatuses();
+    }
+  }, [activeView, adminAccess?.isAdmin, companyWorkspace.members.length, refreshAdminEmployeeStatuses, user?.emailVerified]);
+
+  const personalWhatsAppTarget = useMemo(
+    () =>
+      resolveEmployeeWhatsAppTarget({
+        userId: user?.uid || '',
+        member: companyWorkspace.currentMember,
+        recipients: companyWorkspace.whatsappRecipients,
+        settingsRecipientPhone: settings?.notificationPreferences.recipientPhone || '',
+      }),
+    [
+      companyWorkspace.currentMember,
+      companyWorkspace.whatsappRecipients,
+      settings?.notificationPreferences.recipientPhone,
+      user?.uid,
+    ]
+  );
+
+  const adminEmployeeGmailStats = useMemo(() => {
+    const canViewAdminOverview =
+      companyWorkspace.members.length > 0 &&
+      (companyWorkspace.isCompanyAdmin || Boolean(adminAccess?.isAdmin));
+    if (!canViewAdminOverview) return null;
+    return computeEmployeeGmailAdminStats({
+      members: companyWorkspace.members,
+      departments: companyWorkspace.departments,
+      recipients: companyWorkspace.whatsappRecipients,
+      backendStatuses: adminEmployeeGmailStatuses,
+    });
+  }, [
+    adminAccess?.isAdmin,
+    adminEmployeeGmailStatuses,
+    companyWorkspace.departments,
+    companyWorkspace.isCompanyAdmin,
+    companyWorkspace.members,
+    companyWorkspace.whatsappRecipients,
+  ]);
+
   const handleConnectGmail = useCallback(async (): Promise<string | null> => {
     if (!user || !user.emailVerified || connectingGmail) return null;
     setConnectingGmail(true);
     try {
+      // Prefer server-side Google OAuth 2.0 redirect flow (issues encrypted offline refresh token)
+      // when running top-level and configured on the backend.
+      const isTopLevel = typeof window !== 'undefined' && window.self === window.top;
+      if (isTopLevel) {
+        try {
+          const idToken = await requireIdToken();
+          const oauthResp = await requestEmployeeGmailOAuthUrl(idToken, window.location.origin);
+          if (oauthResp.configured && oauthResp.authUrl) {
+            window.location.assign(oauthResp.authUrl);
+            return null;
+          }
+        } catch {
+          // Fall back cleanly to Firebase popup OAuth + backend vault persistence.
+        }
+      }
+
       const { gmailAccessToken, gmailEmail } = await connectGmailAccount();
       setGmailToken(gmailAccessToken);
+
+      const idToken = await requireIdToken().catch(() => null);
+      if (idToken) {
+        const persisted = await connectEmployeeGmailToken(idToken, {
+          accessToken: gmailAccessToken,
+        }).catch(() => null);
+        if (persisted) {
+          const nextStatus = await fetchEmployeeGmailStatus(idToken).catch(() => null);
+          if (nextStatus) setEmployeeGmailStatus(nextStatus);
+        }
+      }
+
       const existingMeta = gmailMeta;
       const updatedMeta: GmailConnectionMeta = {
         userId: user.uid,
@@ -686,6 +882,13 @@ export default function App() {
       };
       await saveGmailConnection(updatedMeta).catch(() => {});
       setGmailMeta(updatedMeta);
+      mirrorEmployeeGmailStatusToCompany(user, {
+        gmailConnected: true,
+        gmailAddress: updatedMeta.gmailAddress,
+        gmailSyncStatus: 'connected',
+        gmailLastSyncTime: updatedMeta.lastSyncTime,
+        gmailLastError: '',
+      });
       showToast('success', `Connected Gmail account${gmailEmail ? ` (${gmailEmail})` : ''}.`);
       return gmailAccessToken;
     } catch (err) {
@@ -694,7 +897,52 @@ export default function App() {
     } finally {
       setConnectingGmail(false);
     }
-  }, [connectingGmail, gmailMeta, showToast, user]);
+  }, [connectingGmail, gmailMeta, mirrorEmployeeGmailStatusToCompany, requireIdToken, showToast, user]);
+
+  const handleDisconnectEmployeeGmail = useCallback(async () => {
+    if (!user || !user.emailVerified || disconnectingEmployeeGmail) return;
+    setDisconnectingEmployeeGmail(true);
+    try {
+      const idToken = await requireIdToken();
+      await disconnectEmployeeGmail(idToken).catch(() => {});
+      clearGmailAccessToken();
+      setGmailToken(null);
+      setEmployeeGmailStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              connected: false,
+              tokenActive: false,
+              hasRefreshToken: false,
+              syncState: 'disconnected',
+              lastError: '',
+            }
+          : null
+      );
+      const updatedMeta: GmailConnectionMeta = {
+        userId: user.uid,
+        gmailAddress: gmailMeta?.gmailAddress || '',
+        connectionStatus: 'disconnected',
+        lastSyncTime: gmailMeta?.lastSyncTime || '',
+        historyId: gmailMeta?.historyId || '',
+        lastError: '',
+      };
+      await saveGmailConnection(updatedMeta).catch(() => {});
+      setGmailMeta(updatedMeta);
+      mirrorEmployeeGmailStatusToCompany(user, {
+        gmailConnected: false,
+        gmailAddress: '',
+        gmailSyncStatus: 'disconnected',
+        gmailLastSyncTime: updatedMeta.lastSyncTime,
+        gmailLastError: '',
+      });
+      showToast('info', 'Your personal Gmail account has been disconnected.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Unable to disconnect Gmail.');
+    } finally {
+      setDisconnectingEmployeeGmail(false);
+    }
+  }, [disconnectingEmployeeGmail, gmailMeta, mirrorEmployeeGmailStatusToCompany, requireIdToken, showToast, user]);
 
   const handleLogout = useCallback(async () => {
     await logoutUser();
@@ -767,6 +1015,13 @@ export default function App() {
       );
       if (alreadySent && !forceSend) return;
 
+      const resolvedTarget = resolveEmployeeWhatsAppTarget({
+        userId: currentUser.uid,
+        member: companyWorkspace.currentMember,
+        recipients: companyWorkspace.whatsappRecipients,
+        settingsRecipientPhone: activeSettings.notificationPreferences.recipientPhone,
+      });
+
       const messageContent = formatWhatsAppAlertMessage(email);
       const baseRecord: NotificationRecord = {
         notificationId,
@@ -778,7 +1033,7 @@ export default function App() {
         subject: email.subject,
         priority,
         aiSummary: email.aiSummary || email.bodyPreview,
-        whatsappRecipient: activeSettings.notificationPreferences.recipientPhone,
+        whatsappRecipient: resolvedTarget.phone,
         messageContent,
         status: 'sending',
         permanentFailure: false,
@@ -789,7 +1044,7 @@ export default function App() {
 
       await saveNotificationRecord(baseRecord);
 
-      const normalizedTarget = normalizeRecipientPhone(activeSettings.notificationPreferences.recipientPhone);
+      const normalizedTarget = normalizeRecipientPhone(resolvedTarget.phone);
       const ownAccountDigits = normalizeRecipientPhone(whatsappState?.accountPhone);
       const effectiveRecipient =
         normalizedTarget && ownAccountDigits && normalizedTarget === ownAccountDigits ? '' : normalizedTarget;
@@ -849,6 +1104,8 @@ export default function App() {
       }
     },
     [
+      companyWorkspace.currentMember,
+      companyWorkspace.whatsappRecipients,
       loadLiveWhatsAppStatus,
       notifications,
       showToast,
@@ -985,24 +1242,43 @@ export default function App() {
     if (!user || !user.emailVerified || syncing) return;
     void unlockNotificationAudio();
 
+    const useBackendVault = Boolean(employeeGmailStatus?.connected);
     let activeGmailToken = gmailToken || getGmailAccessToken();
-    if (!activeGmailToken) {
+    if (!useBackendVault && !activeGmailToken) {
       activeGmailToken = await handleConnectGmail();
       if (!activeGmailToken) return;
     }
 
     setSyncing(true);
+    mirrorEmployeeGmailStatusToCompany(user, {
+      gmailConnected: true,
+      gmailAddress: employeeGmailStatus?.gmailAddress || gmailMeta?.gmailAddress || '',
+      gmailSyncStatus: 'syncing',
+      gmailLastSyncTime: employeeGmailStatus?.lastSyncTime || gmailMeta?.lastSyncTime || '',
+      gmailLastError: '',
+    });
     try {
       const idToken = await requireIdToken();
       const activeSettings = settings || DEFAULT_USER_SETTINGS(user.uid);
       const knownIds = emails.map((e) => e.gmailMessageId);
       const forceFullSync = force === true || knownIds.length === 0;
-      const syncResp = await syncGmailInbox(idToken, activeGmailToken, {
-        historyId: forceFullSync ? undefined : gmailMeta?.historyId || undefined,
-        maxResults: activeSettings.syncPreferences.maxEmailsPerSync,
-        knownMessageIds: forceFullSync ? [] : knownIds,
-        forceFullSync,
-      });
+      const syncResp = useBackendVault
+        ? await syncEmployeeGmailInbox(idToken, {
+            historyId: forceFullSync ? undefined : gmailMeta?.historyId || undefined,
+            maxResults: activeSettings.syncPreferences.maxEmailsPerSync,
+            knownMessageIds: forceFullSync ? [] : knownIds,
+            forceFullSync,
+            classifyEmails: activeSettings.aiPreferences.enabled,
+            summaryLength: activeSettings.aiPreferences.summaryLength,
+            spamDetectionEnabled: activeSettings.aiPreferences.spamDetectionEnabled,
+            correctionHints: activeSettings.correctionHints,
+          })
+        : await syncGmailInbox(idToken, activeGmailToken!, {
+            historyId: forceFullSync ? undefined : gmailMeta?.historyId || undefined,
+            maxResults: activeSettings.syncPreferences.maxEmailsPerSync,
+            knownMessageIds: forceFullSync ? [] : knownIds,
+            forceFullSync,
+          });
 
       const newlySaved: EmailRecord[] = [];
       let messagesProcessed = 0;
@@ -1051,41 +1327,71 @@ export default function App() {
         };
 
         if (activeSettings.aiPreferences.enabled) {
-          try {
-            const { result } = await classifyEmailApi(idToken, {
-              sender: parsed.sender,
-              senderEmail: parsed.senderEmail,
-              subject: parsed.subject,
-              bodyText: parsed.bodyText,
-              receivedAt: parsed.receivedAt,
-              attachmentsMeta: parsed.attachments,
-              metadataSpamSignals: parsed.spamSignals,
-              metadataSpamScore: parsed.spamHeuristicScore,
-              summaryLength: activeSettings.aiPreferences.summaryLength,
-              spamDetectionEnabled: activeSettings.aiPreferences.spamDetectionEnabled,
-              correctionHints: activeSettings.correctionHints,
-            });
+          const precomputed = (parsed as { aiClassification?: {
+            classification: EmailClassification;
+            importance_score: number;
+            urgency: EmailRecord['urgency'];
+            short_summary: string;
+            reason: string;
+            action_required: string;
+            deadline: string;
+            is_spam: boolean;
+            spam_score: number;
+            spam_indicators: string[];
+          } | null }).aiClassification;
+          if (precomputed) {
             record = {
               ...record,
-              classification: result.classification,
-              importanceScore: result.importance_score,
-              urgency: result.urgency,
-              aiSummary: result.short_summary,
-              reason: result.reason,
-              actionRequired: result.action_required,
-              deadline: result.deadline,
-              isSpam: result.is_spam,
-              spamScore: result.spam_score,
-              spamSignals: result.spam_indicators,
+              classification: precomputed.classification,
+              importanceScore: precomputed.importance_score,
+              urgency: precomputed.urgency,
+              aiSummary: precomputed.short_summary,
+              reason: precomputed.reason,
+              actionRequired: precomputed.action_required,
+              deadline: precomputed.deadline,
+              isSpam: precomputed.is_spam,
+              spamScore: precomputed.spam_score,
+              spamSignals: precomputed.spam_indicators,
               aiStatus: 'analyzed',
               processedAt: new Date().toISOString(),
             };
-          } catch (err) {
-            if (err instanceof ApiAuthError) throw err;
-            aiFailures += 1;
-            record.aiStatus = 'error';
-            record.reason = err instanceof Error ? err.message : 'AI analysis failed';
-            if (apiErrors.length < 5) apiErrors.push(`AI: ${record.reason}`);
+          } else {
+            try {
+              const { result } = await classifyEmailApi(idToken, {
+                sender: parsed.sender,
+                senderEmail: parsed.senderEmail,
+                subject: parsed.subject,
+                bodyText: parsed.bodyText,
+                receivedAt: parsed.receivedAt,
+                attachmentsMeta: parsed.attachments,
+                metadataSpamSignals: parsed.spamSignals,
+                metadataSpamScore: parsed.spamHeuristicScore,
+                summaryLength: activeSettings.aiPreferences.summaryLength,
+                spamDetectionEnabled: activeSettings.aiPreferences.spamDetectionEnabled,
+                correctionHints: activeSettings.correctionHints,
+              });
+              record = {
+                ...record,
+                classification: result.classification,
+                importanceScore: result.importance_score,
+                urgency: result.urgency,
+                aiSummary: result.short_summary,
+                reason: result.reason,
+                actionRequired: result.action_required,
+                deadline: result.deadline,
+                isSpam: result.is_spam,
+                spamScore: result.spam_score,
+                spamSignals: result.spam_indicators,
+                aiStatus: 'analyzed',
+                processedAt: new Date().toISOString(),
+              };
+            } catch (err) {
+              if (err instanceof ApiAuthError) throw err;
+              aiFailures += 1;
+              record.aiStatus = 'error';
+              record.reason = err instanceof Error ? err.message : 'AI analysis failed';
+              if (apiErrors.length < 5) apiErrors.push(`AI: ${record.reason}`);
+            }
           }
         }
 
@@ -1162,6 +1468,16 @@ export default function App() {
       };
       await saveGmailConnection(updatedMeta);
       setGmailMeta(updatedMeta);
+      mirrorEmployeeGmailStatusToCompany(user, {
+        gmailConnected: true,
+        gmailAddress: updatedMeta.gmailAddress,
+        gmailSyncStatus: updatedMeta.connectionStatus === 'error' ? 'failed' : 'connected',
+        gmailLastSyncTime: updatedMeta.lastSyncTime,
+        gmailLastError: updatedMeta.lastError,
+      });
+      if (useBackendVault) {
+        void fetchEmployeeGmailStatus(idToken).then((st) => setEmployeeGmailStatus(st)).catch(() => {});
+      }
 
       if (failedWrites > 0 || syncResp.failedCount > 0) {
         showToast(
@@ -1194,6 +1510,19 @@ export default function App() {
         );
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message.slice(0, 220) : 'Gmail synchronization failed.';
+      mirrorEmployeeGmailStatusToCompany(user, {
+        gmailConnected: Boolean(employeeGmailStatus?.connected || gmailToken),
+        gmailAddress: employeeGmailStatus?.gmailAddress || gmailMeta?.gmailAddress || '',
+        gmailSyncStatus: isGmailTokenError(err) ? 'expired' : 'failed',
+        gmailLastSyncTime: employeeGmailStatus?.lastSyncTime || gmailMeta?.lastSyncTime || '',
+        gmailLastError: errMsg,
+      });
+      if (isGmailTokenError(err)) {
+        setEmployeeGmailStatus((prev) =>
+          prev ? { ...prev, connected: false, tokenActive: false, syncState: 'expired', lastError: errMsg } : null
+        );
+      }
       handleApiFailure(err, 'Gmail synchronization failed.');
     } finally {
       setSyncing(false);
@@ -1201,11 +1530,13 @@ export default function App() {
   }, [
     user,
     gmailToken,
+    employeeGmailStatus,
     syncing,
     settings,
     emails,
     gmailMeta,
     handleConnectGmail,
+    mirrorEmployeeGmailStatusToCompany,
     requireIdToken,
     dispatchEmailNotification,
     dispatchInboxAndPushAlert,
@@ -1213,15 +1544,23 @@ export default function App() {
     showToast,
   ]);
 
-  // Optional auto-sync timer when enabled in user settings (requires an active Gmail token in memory)
+  // Optional auto-sync timer when enabled in user settings (works with either backend encrypted token or session token)
   useEffect(() => {
-    if (!settings?.syncPreferences.autoSyncEnabled || !gmailToken || !user?.emailVerified) return;
+    const canAutoSync = Boolean(employeeGmailStatus?.connected || gmailToken);
+    if (!settings?.syncPreferences.autoSyncEnabled || !canAutoSync || !user?.emailVerified) return;
     const ms = Math.max(1, settings.syncPreferences.intervalMinutes) * 60 * 1000;
     const timer = window.setInterval(() => {
       void handleSyncNow();
     }, ms);
     return () => window.clearInterval(timer);
-  }, [settings?.syncPreferences.autoSyncEnabled, settings?.syncPreferences.intervalMinutes, gmailToken, user?.emailVerified, handleSyncNow]);
+  }, [
+    settings?.syncPreferences.autoSyncEnabled,
+    settings?.syncPreferences.intervalMinutes,
+    employeeGmailStatus?.connected,
+    gmailToken,
+    user?.emailVerified,
+    handleSyncNow,
+  ]);
 
   // Fetch fresh WhatsApp status whenever Settings opens
   useEffect(() => {
@@ -1528,7 +1867,17 @@ export default function App() {
     }));
     try {
       const idToken = await requireIdToken();
-      const next = await requestWhatsAppPairingCodeApi(idToken, phoneNumber);
+      let next: WhatsAppLiveState;
+      try {
+        next = await requestWhatsAppPairingCodeApi(idToken, phoneNumber);
+      } catch (firstErr) {
+        if (firstErr instanceof ApiAuthError && firstErr.code === 'FIREBASE_AUTH_EXPIRED') {
+          const refreshedToken = await requireIdToken(true);
+          next = await requestWhatsAppPairingCodeApi(refreshedToken, phoneNumber);
+        } else {
+          throw firstErr;
+        }
+      }
       setWhatsAppState(next);
       if (next.status === 'pairing_code_ready' && next.pairingCode) {
         showToast('success', 'Pairing code generated. Enter it in WhatsApp Mobile to link this device.');
@@ -2333,7 +2682,7 @@ export default function App() {
                 emails={emails}
                 notifications={notifications}
                 gmailMeta={gmailMeta}
-                gmailTokenActive={Boolean(gmailToken)}
+                gmailTokenActive={Boolean(gmailToken || employeeGmailStatus?.connected)}
                 recipientPhone={activeSettings.notificationPreferences.recipientPhone}
                 whatsappState={whatsappState}
                 health={health}
@@ -2346,6 +2695,17 @@ export default function App() {
                 onNavigate={navigate}
                 onSelectEmail={selectEmailFromDashboard}
                 pendingInviteCount={companyWorkspace.pendingInvites.length}
+                employeeGmailContext={{
+                  backendStatus: employeeGmailStatus,
+                  connecting: connectingGmail,
+                  disconnecting: disconnectingEmployeeGmail,
+                  personalWhatsAppPhone: personalWhatsAppTarget.phone,
+                  personalWhatsAppSource: personalWhatsAppTarget.source,
+                  onDisconnectGmail: () => void handleDisconnectEmployeeGmail(),
+                  adminStats: adminEmployeeGmailStats,
+                  loadingAdminStatuses: loadingAdminEmployeeStatuses,
+                  onRefreshAdminStatuses: () => void refreshAdminEmployeeStatuses(),
+                }}
                 companyContext={
                   companyWorkspace.company
                     ? {

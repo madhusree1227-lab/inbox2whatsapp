@@ -7,6 +7,7 @@ import type {
   WhatsAppAdminDiagnosticsReport,
   WhatsAppLiveState,
 } from '../types/app';
+import { buildApiUrl } from '../utils/apiBase';
 
 export type ApiAuthErrorCode =
   | 'FIREBASE_AUTH_MISSING'
@@ -55,7 +56,7 @@ async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     method: options.method || 'GET',
     headers,
     body: options.body ? JSON.stringify(options.body) : undefined,
@@ -77,7 +78,7 @@ async function apiRequest<T>(
 }
 
 export async function fetchHealth(): Promise<HealthStatus> {
-  const res = await fetch('/api/health');
+  const res = await fetch(buildApiUrl('/api/health'));
   if (!res.ok) {
     throw new Error('Unable to reach server health check.');
   }
@@ -153,7 +154,7 @@ export async function requestWhatsAppPairingCodeApi(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 135000);
   try {
-    const res = await fetch('/api/whatsapp/pairing-code', {
+    const res = await fetch(buildApiUrl('/api/whatsapp/pairing-code'), {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -212,7 +213,7 @@ async function postWhatsAppSend(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 110000);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(buildApiUrl(url), {
       method: 'POST',
       headers: {
         Accept: 'application/json',

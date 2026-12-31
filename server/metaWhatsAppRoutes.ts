@@ -85,10 +85,14 @@ function defaultIsOperatorAdmin(req: AuthenticatedRequest, companyId: string): b
   );
 }
 
+export function isMetaWhatsAppEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return String(env.META_WHATSAPP_ENABLED || '').trim().toLowerCase() === 'true';
+}
+
 export function isLegacyWhatsAppFallbackEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const provider = String(env.WHATSAPP_PROVIDER || 'meta_cloud').trim().toLowerCase();
+  const provider = String(env.WHATSAPP_PROVIDER || 'whatsapp_web_js').trim().toLowerCase();
   const legacyFlag = String(env.WHATSAPP_LEGACY_FALLBACK_ENABLED || '').trim().toLowerCase() === 'true';
-  return provider === 'legacy_wwebjs' || legacyFlag;
+  return provider === 'whatsapp_web_js' || provider === 'legacy_wwebjs' || legacyFlag;
 }
 
 export function createMetaWhatsAppRouter(deps: MetaWhatsAppRouterDeps): Router {
