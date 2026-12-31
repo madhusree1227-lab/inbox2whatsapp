@@ -2813,7 +2813,7 @@ export default function App() {
                   mode={activeView}
                   emails={emails}
                   selectedEmail={selectedEmail}
-                  gmailTokenActive={Boolean(gmailToken)}
+                  gmailTokenActive={Boolean(gmailToken || employeeGmailStatus?.connected)}
                   gmailAddress={gmailMeta?.gmailAddress}
                   syncing={syncing}
                   reanalyzingId={reanalyzingId}
@@ -2854,7 +2854,7 @@ export default function App() {
               <SettingsView
                 settings={activeSettings}
                 gmailMeta={gmailMeta}
-                gmailTokenActive={Boolean(gmailToken)}
+                gmailTokenActive={Boolean(gmailToken || employeeGmailStatus?.connected)}
                 connectingGmail={connectingGmail}
                 whatsappState={whatsappState}
                 lastTestResult={lastTestResult}
@@ -2919,7 +2919,7 @@ export default function App() {
 
           <footer className="border-t border-[#E4E1EE] bg-white/80 mt-auto">
             <div className="max-w-7xl w-full mx-auto px-5 sm:px-7 lg:px-8 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#64748B]">
-              <span>inBox2Whatsapp — Internal Email Alert &amp; Team Management</span>
+              <span>inBox2Whatsapp — Multi-User Email to WhatsApp Alerts</span>
               <div className="flex flex-wrap items-center gap-4">
                 <span>
                   Support:{' '}

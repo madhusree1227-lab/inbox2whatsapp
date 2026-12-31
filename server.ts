@@ -58,6 +58,7 @@ import {
 import { PERSISTENCE_MODE } from './server/tempDevStateStore';
 import { createApiCorsMiddleware } from './server/cors';
 import { createPreviewBackendRelay, resolvePreviewRelayTarget } from './server/previewRelay';
+import { requireCompanyAccess } from './server/companyAuth';
 import {
   buildEmployeeGoogleOAuthUrl,
   buildSafeEmployeeGmailReturnUrl,
@@ -860,6 +861,7 @@ app.get(
   '/api/company/:companyId/gmail/status',
   verifyFirebaseAuth,
   companyUserLimiter,
+  requireCompanyAccess('member'),
   (req: AuthenticatedRequest, res: Response) => {
     const companyId = String(req.params.companyId || '').trim();
     if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {
@@ -881,6 +883,7 @@ app.post(
   '/api/company/:companyId/gmail/connect',
   verifyFirebaseAuth,
   companyUserLimiter,
+  requireCompanyAccess('admin'),
   async (req: AuthenticatedRequest, res: Response) => {
     const companyId = String(req.params.companyId || '').trim();
     if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {
@@ -941,6 +944,7 @@ app.post(
   '/api/company/:companyId/gmail/exchange-code',
   verifyFirebaseAuth,
   companyUserLimiter,
+  requireCompanyAccess('admin'),
   async (req: AuthenticatedRequest, res: Response) => {
     const companyId = String(req.params.companyId || '').trim();
     if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {
@@ -998,6 +1002,7 @@ app.delete(
   '/api/company/:companyId/gmail/disconnect',
   verifyFirebaseAuth,
   companyUserLimiter,
+  requireCompanyAccess('admin'),
   (req: AuthenticatedRequest, res: Response) => {
     const companyId = String(req.params.companyId || '').trim();
     if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {
@@ -1027,6 +1032,7 @@ app.post(
   verifyFirebaseAuth,
   companyUserLimiter,
   aiUserLimiter,
+  requireCompanyAccess('admin'),
   async (req: AuthenticatedRequest, res: Response) => {
     const companyId = String(req.params.companyId || '').trim();
     if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {
@@ -1180,6 +1186,7 @@ app.post(
   '/api/company/:companyId/alerts/notify-email',
   verifyFirebaseAuth,
   companyUserLimiter,
+  requireCompanyAccess('admin'),
   async (req: AuthenticatedRequest, res: Response) => {
     const companyId = String(req.params.companyId || '').trim();
     if (!VALID_USER_ID_RE.test(companyId) || companyId.length < 3) {

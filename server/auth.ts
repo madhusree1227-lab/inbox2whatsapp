@@ -16,10 +16,11 @@ export interface AuthUserContext {
 
 export interface AuthenticatedRequest extends Request {
   authUser?: AuthUserContext;
+  firebaseIdToken?: string;
   gmailAccessToken?: string;
 }
 
-function resolveFirebaseProjectId(): string {
+export function resolveFirebaseProjectId(): string {
   const envId = (process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '').trim();
   if (envId) return envId;
 
@@ -35,6 +36,24 @@ function resolveFirebaseProjectId(): string {
   }
 
   throw new Error('Missing Firebase projectId configuration (FIREBASE_PROJECT_ID or firebase-applet-config.json).');
+}
+
+export function resolveFirestoreDatabaseId(): string {
+  const envDbId = (process.env.FIRESTORE_DATABASE_ID || '').trim();
+  if (envDbId) return envDbId;
+
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as { firestoreDatabaseId?: unknown };
+    if (typeof parsed.firestoreDatabaseId === 'string' && parsed.firestoreDatabaseId.trim()) {
+      return parsed.firestoreDatabaseId.trim();
+    }
+  } catch {
+    // Fallback to default database ID
+  }
+
+  return '(default)';
 }
 
 let cachedAdminApp: App | null = null;
@@ -159,6 +178,7 @@ export async function verifyFirebaseAuth(req: AuthenticatedRequest, res: Respons
       isAdminClaim: (decoded as { admin?: unknown }).admin === true,
       legacyGoogleSubIds: extractLegacyGoogleSubIds(decoded),
     };
+    req.firebaseIdToken = idToken;
     next();
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
